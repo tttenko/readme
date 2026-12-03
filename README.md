@@ -1,10 +1,9 @@
 ```java
-SELECT
-    initiative_id,
-    STRING_AGG(ci_solution, ';' ORDER BY ci_solution) AS ci_solutions
-FROM initiative_meta_ai_object
-WHERE initiative_id = 1647
-  AND is_active = true
-  AND ci_solution IS NOT NULL
-GROUP BY initiative_id;
+Причина бага в том, что при расчёте индикатора «Заполните метрики» фронтенд не учитывает статус применимости метрик.
+
+Для неприменимых метрик (`NOT_APPLICABLE`) бэкенд возвращает `targetValue` и `metricValue` со значением `null`. Фронтенд воспринимает такие метрики как незаполненные и отображает красный индикатор, хотя их заполнение не требуется.
+
+**Ожидаемое поведение:** при проверке заполненности метрик необходимо исключать из расчёта метрики со статусом `NOT_APPLICABLE`. Метрики со статусами `ACTIVE` и `PENDING` должны проверяться по существующей логике.
+
+Необходима доработка на стороне фронтенда. Контракт бэкенда уже содержит поле `applicabilityStatus`.
 ```
