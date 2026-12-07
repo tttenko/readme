@@ -1,52 +1,50 @@
 ```java
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
-import org.springframework.http.HttpStatus
-import org.springframework.http.MediaType
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestMapping
-import org.springframework.web.bind.annotation.ResponseStatus
 import org.springframework.web.bind.annotation.RestController
-import ru.sber.prm.auth.aspect.IntrospectApiKey
-import ru.sber.prm.service.meta.MetaIntegrationService
 
 @RestController
-@RequestMapping(
-    value = ["/internal/v1/meta"],
-    consumes = [MediaType.APPLICATION_JSON_VALUE]
-)
+@RequestMapping("/internal/v1/meta")
 @ConditionalOnProperty(
     prefix = "prm-auth",
     name = ["introspect-integration-enabled"],
     havingValue = "true"
 )
 class InternalMetaIntegrationController(
-    private val metaIntegrationService: MetaIntegrationService
+    private val metaControlObjectService: MetaControlObjectService,
+    private val metaNsiService: MetaNsiService,
+    private val metaAiAgentService: MetaAiAgentService
 ) {
 
     @IntrospectApiKey
     @PostMapping("/edas/control-objects")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    fun receiveEdasControlObject(@RequestBody request: ObjectNode) {
-        metaIntegrationService.processEdasControlObject(request)
+    fun synchronizeControlObject(
+        @RequestBody request: ObjectNode
+    ) {
+        metaControlObjectService.synchronize(request)
     }
 
     @IntrospectApiKey
     @PostMapping("/nsi/items")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    fun receiveMetaNsiItem(@RequestBody request: ObjectNode) {
-        metaIntegrationService.processMetaNsiItem(request)
+    fun synchronizeNsiItem(
+        @RequestBody request: ObjectNode
+    ) {
+        metaNsiService.synchronize(request)
     }
 
     @IntrospectApiKey
     @PostMapping("/ai-agents")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    fun receiveMetaAiAgent(@RequestBody request: ObjectNode) {
-        metaIntegrationService.processMetaAiAgent(request)
+    fun synchronizeAiAgent(
+        @RequestBody request: ObjectNode
+    ) {
+        metaAiAgentService.synchronize(request)
     }
 }
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import java.time.OffsetDateTime
 import java.util.UUID
@@ -58,15 +56,25 @@ data class EdasControlObjectDto(
 
     val code: String? = null,
 
+    @JsonProperty("service_desk_id")
+    val serviceDeskId: String? = null,
+
     @JsonProperty("short_name")
     val shortName: String? = null,
 
     @JsonProperty("full_name")
     val fullName: String? = null,
 
+    val status: String? = null,
+
     @JsonProperty("date_last_change")
     val dateLastChange: OffsetDateTime? = null
 )
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
+import com.fasterxml.jackson.annotation.JsonProperty
+import java.time.OffsetDateTime
+import java.util.UUID
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class MetaNsiItemDto(
@@ -95,6 +103,12 @@ data class MetaNsiItemDto(
     val ctModify: OffsetDateTime? = null
 )
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
+import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.databind.JsonNode
+import java.time.OffsetDateTime
+import java.util.UUID
+
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class MetaAiAgentDto(
 
@@ -106,20 +120,18 @@ data class MetaAiAgentDto(
 
     val name: String? = null,
 
-    val gigausage: String? = null,
-
     val description: String? = null,
-
-    val status: String? = null,
 
     @JsonProperty("is_agent")
     val isAgent: Boolean? = null,
 
-    @JsonProperty("department_dit")
-    val departmentDit: String? = null,
+    val gigausage: String? = null,
 
-    @JsonProperty("owner_dit")
-    val ownerDit: String? = null,
+    val maturity: JsonNode? = null,
+
+    val status: String? = null,
+
+    val criticality: String? = null,
 
     @JsonProperty("module_control_object_id")
     val moduleControlObjectId: UUID? = null,
@@ -127,7 +139,18 @@ data class MetaAiAgentDto(
     @JsonProperty("fp_control_object_id")
     val fpControlObjectId: UUID? = null,
 
-    val ekou: List<JsonNode?>? = null,
+    @JsonProperty("department_dit")
+    val departmentDit: String? = null,
+
+    @JsonProperty("owner_dit")
+    val ownerDit: String? = null,
+
+    @JsonProperty("process_absent")
+    val processAbsent: Boolean? = null,
+
+    val process: JsonNode? = null,
+
+    val ekou: JsonNode? = null,
 
     @JsonProperty("date_last_change")
     val dateLastChange: OffsetDateTime? = null
@@ -136,86 +159,184 @@ data class MetaAiAgentDto(
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
-import org.slf4j.LoggerFactory
 import org.springframework.http.HttpStatus
-import org.springframework.stereotype.Service
+import org.springframework.stereotype.Component
 import org.springframework.web.server.ResponseStatusException
-import ru.sber.prm.dto.meta.EdasControlObjectDto
-import ru.sber.prm.dto.meta.MetaAiAgentDto
-import ru.sber.prm.dto.meta.MetaNsiItemDto
 
-@Service
-class MetaIntegrationService(
+@Component
+class MetaPayloadMapper(
     private val objectMapper: ObjectMapper
 ) {
 
-    companion object {
-        private val log = LoggerFactory.getLogger(MetaIntegrationService::class.java)
-    }
-
-    /**
-     * Обрабатывает сведения об объекте контроля EDAS.
-     */
-    fun processEdasControlObject(payload: ObjectNode) {
-        val request = deserialize(payload, EdasControlObjectDto::class.java)
-
-        validate(request.guid != null, "EDAS message does not contain guid")
-        validate(request.dateLastChange != null, "EDAS message does not contain date_last_change")
-
-        log.info(
-            "EDAS control object received: guid={}, code={}, dateLastChange={}",
-            request.guid, request.code, request.dateLastChange
-        )
-    }
-
-    /**
-     * Обрабатывает сведения об элементе справочника META NSI.
-     */
-    fun processMetaNsiItem(payload: ObjectNode) {
-        val request = deserialize(payload, MetaNsiItemDto::class.java)
-
-        validate(!request.directory.isNullOrBlank(), "META NSI message does not contain directory")
-        validate(request.ckId != null, "META NSI message does not contain ck_id")
-
-        log.info(
-            "META NSI item received: directory={}, ckId={}, ctModify={}",
-            request.directory, request.ckId, request.ctModify
-        )
-    }
-
-    /**
-     * Обрабатывает сведения об AI-агенте или LLM-решении META.
-     */
-    fun processMetaAiAgent(payload: ObjectNode) {
-        val request = deserialize(payload, MetaAiAgentDto::class.java)
-
-        validate(request.id != null, "META AI Agent message does not contain id")
-        validate(request.dateLastChange != null, "META AI Agent message does not contain date_last_change")
-
-        log.info(
-            "META AI agent received: id={}, crossgoal={}, ci={}, dateLastChange={}",
-            request.id, request.crossgoal, request.ci, request.dateLastChange
-        )
-    }
-
-    private fun <T> deserialize(payload: ObjectNode, type: Class<T>): T {
+    fun <T> map(
+        payload: ObjectNode,
+        targetClass: Class<T>
+    ): T {
         return try {
-            objectMapper.treeToValue(payload, type)
+            objectMapper.treeToValue(payload, targetClass)
         } catch (exception: JsonProcessingException) {
             throw ResponseStatusException(
                 HttpStatus.BAD_REQUEST,
-                "Invalid META message",
+                "Invalid META payload: ${targetClass.simpleName}",
                 exception
             )
         }
     }
+}
 
-    private fun validate(condition: Boolean, message: String) {
-        if (!condition) {
-            throw ResponseStatusException(HttpStatus.BAD_REQUEST, message)
+import com.fasterxml.jackson.databind.node.ObjectNode
+import org.slf4j.LoggerFactory
+import org.springframework.http.HttpStatus
+import org.springframework.stereotype.Service
+import org.springframework.web.server.ResponseStatusException
+
+@Service
+class MetaControlObjectService(
+    private val metaPayloadMapper: MetaPayloadMapper
+) {
+
+    fun synchronize(payload: ObjectNode) {
+        val controlObject = metaPayloadMapper.map(
+            payload,
+            EdasControlObjectDto::class.java
+        )
+
+        validate(controlObject)
+
+        log.info(
+            "EDAS control object received: guid={}, code={}, dateLastChange={}",
+            controlObject.guid,
+            controlObject.code,
+            controlObject.dateLastChange
+        )
+    }
+
+    private fun validate(controlObject: EdasControlObjectDto) {
+        if (controlObject.guid == null) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "EDAS control object guid is required"
+            )
+        }
+
+        if (controlObject.dateLastChange == null) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "EDAS control object date_last_change is required"
+            )
         }
     }
+
+    companion object {
+        private val log = LoggerFactory.getLogger(
+            MetaControlObjectService::class.java
+        )
+    }
 }
+
+import com.fasterxml.jackson.databind.node.ObjectNode
+import org.slf4j.LoggerFactory
+import org.springframework.http.HttpStatus
+import org.springframework.stereotype.Service
+import org.springframework.web.server.ResponseStatusException
+
+@Service
+class MetaNsiService(
+    private val metaPayloadMapper: MetaPayloadMapper
+) {
+
+    fun synchronize(payload: ObjectNode) {
+        val nsiItem = metaPayloadMapper.map(
+            payload,
+            MetaNsiItemDto::class.java
+        )
+
+        validate(nsiItem)
+
+        log.info(
+            "META NSI item received: directory={}, ckId={}, ckCode={}, ctModify={}",
+            nsiItem.directory,
+            nsiItem.ckId,
+            nsiItem.ckCode,
+            nsiItem.ctModify
+        )
+    }
+
+    private fun validate(nsiItem: MetaNsiItemDto) {
+        if (nsiItem.directory.isNullOrBlank()) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "META NSI directory is required"
+            )
+        }
+
+        if (nsiItem.ckId == null) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "META NSI ck_id is required"
+            )
+        }
+    }
+
+    companion object {
+        private val log = LoggerFactory.getLogger(
+            MetaNsiService::class.java
+        )
+    }
+}
+
+import com.fasterxml.jackson.databind.node.ObjectNode
+import org.slf4j.LoggerFactory
+import org.springframework.http.HttpStatus
+import org.springframework.stereotype.Service
+import org.springframework.web.server.ResponseStatusException
+
+@Service
+class MetaAiAgentService(
+    private val metaPayloadMapper: MetaPayloadMapper
+) {
+
+    fun synchronize(payload: ObjectNode) {
+        val aiAgent = metaPayloadMapper.map(
+            payload,
+            MetaAiAgentDto::class.java
+        )
+
+        validate(aiAgent)
+
+        log.info(
+            "META AI agent received: id={}, ci={}, crossgoal={}, dateLastChange={}",
+            aiAgent.id,
+            aiAgent.ci,
+            aiAgent.crossgoal,
+            aiAgent.dateLastChange
+        )
+    }
+
+    private fun validate(aiAgent: MetaAiAgentDto) {
+        if (aiAgent.id == null) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "META AI agent id is required"
+            )
+        }
+
+        if (aiAgent.dateLastChange == null) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "META AI agent date_last_change is required"
+            )
+        }
+    }
+
+    companion object {
+        private val log = LoggerFactory.getLogger(
+            MetaAiAgentService::class.java
+        )
+    }
+}
+
+
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
