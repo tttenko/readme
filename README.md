@@ -1,16 +1,5 @@
 ```java
-@Component
-class MetaPayloadMapper(
-    private val objectMapper: ObjectMapper
-) {
+mvn dependency:tree "-Dincludes=org.hibernate.orm:hibernate-core"
 
-    fun mapAiAgent(payload: ObjectNode): MetaAiAgentDto =
-        objectMapper.treeToValue<MetaAiAgentDto>(payload)
-
-    fun mapControlObject(payload: ObjectNode): EdasControlObjectDto =
-        objectMapper.treeToValue<EdasControlObjectDto>(payload)
-
-    fun mapNsiItem(payload: ObjectNode): MetaNsiItemDto =
-        objectMapper.treeToValue<MetaNsiItemDto>(payload)
-}
+mvn dependency:tree "-Dincludes=com.fasterxml.jackson.core:jackson-databind,tools.jackson.core:jackson-databind"
 ```
