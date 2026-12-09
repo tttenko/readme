@@ -1,303 +1,123 @@
 ```java
 
-<?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<databaseChangeLog
-        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
-        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-3.5.xsd">
+# Доработка модели данных интеграции с META
 
-    <changeSet id="create-meta-ai-agent-state" author="KoptenkoMV">
+Таблицы `meta_integration_error` и `meta_integration_partition_state` предлагается разместить на стороне `prm-integr`, поскольку данный компонент непосредственно взаимодействует с Kafka и отвечает за доставку сообщений в `prm-ai-backend`.
 
-        <createTable tableName="meta_ai_agent_state" remarks="Текущее состояние ИИ-агента META">
-            <column name="meta_agent_guid" type="UUID" remarks="GUID ИИ-агента META">
-                <constraints primaryKey="true" primaryKeyName="pk_meta_ai_agent_state" nullable="false"/>
-            </column>
-            <column name="ci" type="VARCHAR(255)" remarks="Номер ИИ-агента META, не КЭ"/>
-            <column name="source_changed_at" type="TIMESTAMP WITH TIME ZONE" remarks="Версия объекта из date_last_change">
-                <constraints nullable="false"/>
-            </column>
-            <column name="name" type="VARCHAR(255)"/>
-            <column name="description" type="TEXT"/>
-            <column name="status" type="VARCHAR(255)"/>
-            <column name="block_owner" type="VARCHAR(255)"/>
-            <column name="department_owner" type="VARCHAR(255)"/>
-            <column name="owner" type="VARCHAR(255)"/>
-            <column name="department_dit" type="VARCHAR(255)"/>
-            <column name="owner_dit" type="VARCHAR(255)"/>
-            <column name="is_agent" type="BOOLEAN"/>
-            <column name="maturity" type="INTEGER"/>
-            <column name="criticality" type="VARCHAR(255)"/>
-            <column name="designer" type="JSONB"/>
-            <column name="process_absent" type="BOOLEAN"/>
-            <column name="process" type="JSONB"/>
-            <column name="crossgoal" type="VARCHAR(255)"/>
-            <column name="gigausage" type="VARCHAR(255)"/>
-            <column name="certificate_giga_number" type="VARCHAR(255)"/>
-            <column name="module_control_object_id" type="UUID" remarks="GUID объекта EDAS"/>
-            <column name="fp_control_object_id" type="UUID"/>
-            <column name="cafo_link_id" type="UUID"/>
-            <column name="g1_llm_usage" type="BOOLEAN"/>
-            <column name="g2_external_sources" type="BOOLEAN"/>
-            <column name="g3_tools_select" type="BOOLEAN"/>
-            <column name="g4_agent_cycle" type="BOOLEAN"/>
-            <column name="g5_reproducibility" type="BOOLEAN"/>
-            <column name="is_use_assistant" type="BOOLEAN"/>
-            <column name="validation" type="BOOLEAN"/>
-            <column name="risk_assessment" type="BOOLEAN"/>
-            <column name="link_test_baskets" type="TEXT"/>
-            <column name="link_training_baskets" type="TEXT"/>
-            <column name="link_validation_baskets" type="TEXT"/>
-            <column name="execution_aef" type="BOOLEAN"/>
-            <column name="ekou" type="JSONB"/>
-            <column name="certificate_giga_period" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="degree_significance" type="VARCHAR(255)"/>
-            <column name="received_at" type="TIMESTAMP WITH TIME ZONE" remarks="Время обработки текущей версии">
-                <constraints nullable="false"/>
-            </column>
-            <column name="raw_payload" type="JSONB" remarks="Полный исходный JSON">
-                <constraints nullable="false"/>
-            </column>
-        </createTable>
+## 1. meta_integration_error
 
-        <createIndex tableName="meta_ai_agent_state" indexName="idx_meta_ai_agent_state_crossgoal">
-            <column name="crossgoal"/>
-        </createIndex>
+**Назначение:** хранение Kafka-сообщений, которые не удалось обработать, для диагностики и последующей повторной обработки.
 
-        <createIndex tableName="meta_ai_agent_state" indexName="idx_meta_ai_agent_state_module_control_object_id">
-            <column name="module_control_object_id"/>
-        </createIndex>
+| Поле | Тип | Nullable | Назначение |
+|---|---|---|---|
+| id | BIGSERIAL | NO | PK, идентификатор записи |
+| consumer_name | VARCHAR(255) | NO | Идентификатор consumer group |
+| topic | VARCHAR(255) | NO | Наименование топика |
+| partition | INTEGER | NO | Номер партиции |
+| message_offset | BIGINT | NO | Offset сообщения |
+| record_key | TEXT | YES | Ключ Kafka-сообщения |
+| retry_count | INTEGER | NO | Количество попыток обработки |
+| error_code | VARCHAR(255) | YES | Код последней ошибки |
+| error_description | TEXT | NO | Описание последней ошибки |
+| payload | JSONB | YES | Исходное сообщение для диагностики и переобработки |
+| **status** | **VARCHAR(32)** | **NO** | **Статус обработки ошибки** |
+| created_at | TIMESTAMPTZ | NO | Дата первой регистрации ошибки |
+| **updated_at** | **TIMESTAMPTZ** | **NO** | **Дата последнего обновления записи** |
+| **resolved_at** | **TIMESTAMPTZ** | **YES** | **Дата успешной повторной обработки** |
 
-        <createIndex tableName="meta_ai_agent_state" indexName="idx_meta_ai_agent_state_ci">
-            <column name="ci"/>
-        </createIndex>
+### Ограничения
 
-        <rollback>
-            <dropTable tableName="meta_ai_agent_state"/>
-        </rollback>
+- PRIMARY KEY (id)
+- UNIQUE (consumer_name, topic, partition, message_offset)
+- DEFAULT status = PENDING
+- INDEX (status, created_at)
 
-    </changeSet>
+### Статусы
 
-</databaseChangeLog>
+| Статус | Описание |
+|---|---|
+| PENDING | Сообщение сохранено, но бизнес-обработка не завершена |
+| RESOLVED | Сообщение успешно обработано повторно |
 
+### Обоснование дополнительных полей
 
-<?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<databaseChangeLog
-        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
-        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-3.5.xsd">
+- **status** — позволяет отличать необработанные сообщения от успешно переобработанных без физического удаления записей.
+- **updated_at** — позволяет определить время последней попытки обработки.
+- **resolved_at** — позволяет определить, когда ошибка была устранена.
 
-    <changeSet id="create-meta-control-object-state" author="KoptenkoMV">
+Уникальное ограничение исключает дублирование записей при повторной доставке одного Kafka-сообщения. При повторной ошибке обновляется существующая запись, увеличивается retry_count и актуализируется описание ошибки.
 
-        <createTable tableName="meta_control_object_state" remarks="Текущее состояние объекта управления EDAS">
-            <column name="guid" type="UUID" remarks="GUID объекта управления EDAS">
-                <constraints primaryKey="true" primaryKeyName="pk_meta_control_object_state" nullable="false"/>
-            </column>
-            <column name="kafka_id" type="BIGINT"/>
-            <column name="timestamp_column" type="BIGINT"/>
-            <column name="code" type="TEXT"/>
-            <column name="short_name" type="TEXT"/>
-            <column name="full_name" type="TEXT"/>
-            <column name="nickname" type="TEXT"/>
-            <column name="short_description" type="TEXT"/>
-            <column name="cloud_ready" type="TEXT"/>
-            <column name="platform_ready" type="TEXT"/>
-            <column name="released_in_operation_date" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="service_desk_id" type="TEXT" remarks="КЭ решения"/>
-            <column name="status" type="TEXT"/>
-            <column name="centralization_level" type="TEXT"/>
-            <column name="system_criticality" type="TEXT"/>
-            <column name="criticality_date" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="criticality_link" type="TEXT"/>
-            <column name="criticality_removal_basis" type="TEXT"/>
-            <column name="target_status" type="TEXT"/>
-            <column name="parent_id" type="UUID"/>
-            <column name="system_type" type="TEXT"/>
-            <column name="received_data_confidential_level" type="TEXT"/>
-            <column name="received_data_integrity_level" type="TEXT"/>
-            <column name="date_decommissioning" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="date_last_change" type="TIMESTAMP WITH TIME ZONE" remarks="Версия объекта">
-                <constraints nullable="false"/>
-            </column>
-            <column name="author_last_change" type="TEXT"/>
-            <column name="location" type="TEXT"/>
-            <column name="department_owner" type="TEXT"/>
-            <column name="department_owner_name" type="TEXT"/>
-            <column name="department_owner_code" type="TEXT"/>
-            <column name="block_owner" type="TEXT"/>
-            <column name="block_owner_name" type="TEXT"/>
-            <column name="tribe_owner" type="TEXT"/>
-            <column name="tribe_owner_name" type="TEXT"/>
-            <column name="id_app" type="TEXT"/>
-            <column name="date_create" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="author_create" type="TEXT"/>
-            <column name="date_planned_decommissioning" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="released_in_pilot_operation_date" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="released_in_production_operation_date" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="released_in_archive_operation_date" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="it_service" type="BOOLEAN"/>
-            <column name="is_out" type="BOOLEAN"/>
-            <column name="transformation_strategy" type="TEXT"/>
-            <column name="target_status_new" type="TEXT"/>
-            <column name="technological_status" type="TEXT"/>
-            <column name="special_purposes" type="TEXT"/>
-            <column name="number_arch_meeting" type="TEXT"/>
-            <column name="date_arch_meeting" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="planned_category_kii" type="TEXT"/>
-            <column name="date_planned_category_kii" type="TEXT"/>
-            <column name="fact_category_kii" type="TEXT"/>
-            <column name="date_fact_category_kii" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="forbidden_arch_status" type="BOOLEAN"/>
-            <column name="forbidden_update" type="BOOLEAN"/>
-            <column name="forbidden_update_date" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="capability_guid" type="TEXT"/>
-            <column name="tag" type="TEXT"/>
-            <column name="dictionary_platform_guid" type="TEXT"/>
-            <column name="ecosystem_guid" type="TEXT"/>
-            <column name="planning_date_complete_migration_l2p" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="date_complete_migration_l2p" type="TIMESTAMP WITH TIME ZONE"/>
-            <column name="functional_transformation" type="TEXT"/>
-            <column name="target_readiness_solution_guid" type="TEXT"/>
-            <column name="development_restrictions" type="TEXT"/>
-            <column name="integration_component" type="BOOLEAN"/>
-            <column name="ck_classification_ids" type="TEXT"/>
-            <column name="ck_optional_classification_ids" type="TEXT"/>
-            <column name="responsible" type="TEXT"/>
-            <column name="contains_critical_data" type="BOOLEAN"/>
-            <column name="need_approval_security_expert" type="BOOLEAN"/>
-            <column name="not_need_approval_security_expert_reason" type="TEXT"/>
-            <column name="ai_technologies" type="BOOLEAN"/>
-            <column name="is_reusable" type="BOOLEAN"/>
-            <column name="outside_sbergile" type="BOOLEAN"/>
-            <column name="release_name_trial" type="TEXT"/>
-            <column name="release_url_trial" type="TEXT"/>
-            <column name="release_name_production" type="TEXT"/>
-            <column name="release_url_production" type="TEXT"/>
-            <column name="creation_way" type="TEXT"/>
-            <column name="update_method" type="TEXT"/>
-            <column name="creation_initiator" type="TEXT"/>
-            <column name="author_creator" type="TEXT"/>
-            <column name="received_at" type="TIMESTAMP WITH TIME ZONE" remarks="Время обработки текущей версии">
-                <constraints nullable="false"/>
-            </column>
-            <column name="raw_payload" type="JSONB" remarks="Полный исходный JSON">
-                <constraints nullable="false"/>
-            </column>
-        </createTable>
+### Правила обработки
 
-        <createIndex tableName="meta_control_object_state" indexName="idx_meta_control_object_state_service_desk_id">
-            <column name="service_desk_id"/>
-        </createIndex>
+1. При временной ошибке выполняется повторная попытка обработки.
+2. Если сообщение невозможно обработать, оно сохраняется в таблицу ошибок.
+3. Подтверждение Kafka offset допускается только после успешного сохранения сообщения в таблицу ошибок, если согласована стратегия карантина.
+4. Если сохранение ошибки завершилось неудачно, offset не подтверждается.
+5. При успешной повторной обработке запись переводится в RESOLVED.
 
-        <createIndex tableName="meta_control_object_state" indexName="idx_meta_control_object_state_date_last_change">
-            <column name="date_last_change"/>
-        </createIndex>
+При массовой недоступности prm-ai-backend или возникновении ошибок авторизации необходимо предусмотреть повторную доставку либо приостановку чтения, чтобы избежать массового накопления сообщений в таблице ошибок.
 
-        <rollback>
-            <dropTable tableName="meta_control_object_state"/>
-        </rollback>
+Некорректный JSON допускается сохранять в JSONB в виде JSON-строки, чтобы не потерять исходное содержимое сообщения.
 
-    </changeSet>
+---
 
-</databaseChangeLog>
+## 2. meta_integration_partition_state
 
+**Назначение:** хранение технического состояния первоначального наполнения по каждой партиции Kafka и определение момента завершения загрузки данных из META.
 
-<?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<databaseChangeLog
-        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
-        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-3.5.xsd">
+| Поле | Тип | Nullable | Назначение |
+|---|---|---|---|
+| consumer_name | VARCHAR(255) | NO | Идентификатор consumer group |
+| topic | VARCHAR(255) | NO | Наименование топика |
+| partition | INTEGER | NO | Номер партиции |
+| **initial_start_offset** | **BIGINT** | **NO** | **Начальная позиция чтения при первоначальном наполнении** |
+| initial_end_offset | BIGINT | NO | End offset, зафиксированный при старте первоначального наполнения |
+| committed_offset | BIGINT | YES | Последний подтверждённый Kafka offset — позиция следующего сообщения |
+| **created_at** | **TIMESTAMPTZ** | **NO** | **Дата регистрации состояния партиции** |
+| updated_at | TIMESTAMPTZ | NO | Дата последнего обновления состояния |
 
-    <changeSet id="create-meta-nsi-value" author="KoptenkoMV">
+### Ограничения
 
-        <createTable tableName="meta_nsi_value" remarks="Локальные значения справочников META НСИ">
-            <column name="directory" type="VARCHAR(255)" remarks="Техническое имя справочника">
-                <constraints nullable="false"/>
-            </column>
-            <column name="value" type="VARCHAR(255)" remarks="Значение поля ck_id согласно актуальной документации">
-                <constraints nullable="false"/>
-            </column>
-            <column name="name" type="VARCHAR(1000)" remarks="Человекочитаемое значение cv_name"/>
-            <column name="source_changed_at" type="TIMESTAMP WITH TIME ZONE" remarks="Дата изменения элемента ct_modify"/>
-            <column name="is_active" type="BOOLEAN" remarks="Активность с учётом cl_active и cl_deleted">
-                <constraints nullable="false"/>
-            </column>
-            <column name="updated_at" type="TIMESTAMP WITH TIME ZONE" remarks="Время локального обновления">
-                <constraints nullable="false"/>
-            </column>
-        </createTable>
+PRIMARY KEY (consumer_name, topic, partition)
 
-        <addPrimaryKey tableName="meta_nsi_value"
-                       columnNames="directory, value"
-                       constraintName="pk_meta_nsi_value"/>
+### Обоснование дополнительных полей
 
-        <rollback>
-            <dropTable tableName="meta_nsi_value"/>
-        </rollback>
+- **initial_start_offset** — позволяет определить исходный диапазон первоначального наполнения, контролировать прогресс и находить необработанные сообщения, относящиеся именно к первоначальной загрузке.
+- **created_at** — позволяет определить дату регистрации партиции при первоначальном наполнении.
 
-    </changeSet>
+### Правила работы
 
-</databaseChangeLog>
+1. При запуске первоначального наполнения для каждой партиции фиксируются initial_start_offset и initial_end_offset.
+2. При перезапуске приложения первоначальные границы не перезаписываются.
+3. После подтверждения offset в Kafka актуализируется committed_offset.
+4. Источником истины для committed_offset остаётся Kafka. При перезапуске значение в БД сверяется с фактическим состоянием consumer group.
+5. Партиция считается вычитанной, когда committed_offset >= initial_end_offset. Для изначально пустой партиции предусматривается отдельная проверка отсутствия данных для загрузки.
+6. Первоначальное наполнение считается успешно завершённым после обработки всех необходимых партиций топиков МЕТА и ЕДАС и отсутствия необработанных ошибок в диапазонах первоначальной загрузки.
 
+Достижение end offset само по себе не гарантирует полноту данных источника. Необходимо учитывать политику хранения сообщений в Kafka.
 
-<?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<databaseChangeLog
-        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
-        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-3.5.xsd">
+После успешного завершения первоначального наполнения prm-integr уведомляет prm-ai-backend, который выполняет окончательное сопоставление локальных объектов и актуализацию статусов синхронизации.
 
-    <changeSet id="extend-initiative-meta-ai-object-for-meta-sync" author="KoptenkoMV">
+---
 
-        <addColumn tableName="initiative_meta_ai_object">
-            <column name="meta_agent_guid" type="UUID" remarks="GUID связанного ИИ-агента META"/>
-            <column name="sync_status" type="VARCHAR(32)" defaultValue="PENDING_SYNC" remarks="Статус синхронизации с META">
-                <constraints nullable="false"/>
-            </column>
-            <column name="last_sync_at" type="TIMESTAMP WITH TIME ZONE" remarks="Последняя успешная синхронизация"/>
-        </addColumn>
+## 3. Разделение ответственности
 
-        <addForeignKeyConstraint
-                baseTableName="initiative_meta_ai_object"
-                baseColumnNames="meta_agent_guid"
-                constraintName="fk_initiative_meta_ai_object_meta_agent"
-                referencedTableName="meta_ai_agent_state"
-                referencedColumnNames="meta_agent_guid"/>
+**prm-integr:**
 
-        <dropIndex tableName="initiative_meta_ai_object" indexName="idx_initiative_meta_ai_object_initiative_ci"/>
+- Вычитывание Kafka-сообщений.
+- Управление offset.
+- Повторная доставка.
+- Хранение ошибочных сообщений.
+- Контроль завершения первоначального наполнения.
 
-        <sql dbms="postgresql">
-            CREATE UNIQUE INDEX idx_initiative_meta_ai_object_local_ci
-                ON initiative_meta_ai_object (initiative_id, ci_solution)
-                WHERE meta_agent_guid IS NULL;
-        </sql>
+**prm-ai-backend:**
 
-        <createIndex tableName="initiative_meta_ai_object"
-                     indexName="idx_initiative_meta_ai_object_initiative_guid" unique="true">
-            <column name="initiative_id"/>
-            <column name="meta_agent_guid"/>
-        </createIndex>
+- Валидация бизнес-данных.
+- Хранение актуального состояния МЕТА, ЕДАС и НСИ.
+- Версионирование и идемпотентность.
+- Сопоставление ИИ-агентов с инициативами.
+- Управление статусами синхронизации.
+- Формирование пользовательской истории изменений.
 
-        <createIndex tableName="initiative_meta_ai_object" indexName="idx_initiative_meta_ai_object_meta_agent_guid">
-            <column name="meta_agent_guid"/>
-        </createIndex>
-
-        <rollback>
-            <!-- Восстановление старого индекса возможно только при отсутствии повторяющихся КЭ. -->
-            <createIndex tableName="initiative_meta_ai_object" indexName="idx_initiative_meta_ai_object_initiative_ci" unique="true">
-                <column name="initiative_id"/>
-                <column name="ci_solution"/>
-            </createIndex>
-            <dropIndex tableName="initiative_meta_ai_object" indexName="idx_initiative_meta_ai_object_local_ci"/>
-            <dropIndex tableName="initiative_meta_ai_object" indexName="idx_initiative_meta_ai_object_initiative_guid"/>
-            <dropIndex tableName="initiative_meta_ai_object" indexName="idx_initiative_meta_ai_object_meta_agent_guid"/>
-            <dropForeignKeyConstraint baseTableName="initiative_meta_ai_object" constraintName="fk_initiative_meta_ai_object_meta_agent"/>
-            <dropColumn tableName="initiative_meta_ai_object" columnName="last_sync_at"/>
-            <dropColumn tableName="initiative_meta_ai_object" columnName="sync_status"/>
-            <dropColumn tableName="initiative_meta_ai_object" columnName="meta_agent_guid"/>
-        </rollback>
-
-    </changeSet>
-
-</databaseChangeLog>
-
-
+Такое разделение позволяет не связывать бизнес-логику prm-ai-backend с техническими особенностями Kafka.
 ```
