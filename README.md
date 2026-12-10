@@ -1,19 +1,19 @@
 ```java
 
-SELECT id,
-       initiative_id,
-       crossgoal,
-       ci_solution,
-       source,
-       is_active,
-       sync_status,
-       meta_agent_guid
-FROM initiative_meta_ai_object
-WHERE is_active = true
-  AND meta_agent_guid IS NULL
-  AND ci_solution IS NOT NULL
-  AND crossgoal IS NOT NULL
-ORDER BY id DESC
-LIMIT 10;
+<changeSet id="rename-meta-ai-object-source-to-file-import" author="KoptenkoMV">
+
+    <update tableName="initiative_meta_ai_object">
+        <column name="source" value="FILE_IMPORT"/>
+        <where>source = 'META'</where>
+    </update>
+
+    <rollback>
+        <update tableName="initiative_meta_ai_object">
+            <column name="source" value="META"/>
+            <where>source = 'FILE_IMPORT'</where>
+        </update>
+    </rollback>
+
+</changeSet>
 
 ```
