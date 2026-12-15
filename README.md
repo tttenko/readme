@@ -1,5 +1,789 @@
 ```java
 
+/**
+ * Возвращает действующие связи для указанного набора инициатив.
+ *
+ * Используется при формировании снимка пользовательских данных
+ * до и после автоматической синхронизации.
+ */
+@Query(
+    """
+    SELECT relation
+    FROM InitiativeMetaAiObjectEntity relation
+    WHERE relation.initiative.id IN :initiativeIds
+      AND relation.isActive = true
+    """
+)
+fun findActiveByInitiativeIds(
+    @Param("initiativeIds") initiativeIds: Collection<Long>
+): List<InitiativeMetaAiObjectEntity>
+
+/**
+ * Возвращает идентификаторы инициатив, в которых используется
+ * указанное значение справочника META НСИ.
+ *
+ * Для связанного агента объект управления определяется по GUID.
+ * Для самостоятельного локального КЭ объект управления
+ * учитывается только при единственном совпадении по КЭ.
+ */
+@Query(
+    """
+    SELECT DISTINCT relation.initiative.id
+    FROM InitiativeMetaAiObjectEntity relation
+    WHERE relation.isActive = true
+      AND (
+          EXISTS (
+              SELECT agent.metaAgentGuid
+              FROM MetaAiAgentStateEntity agent
+              WHERE agent.metaAgentGuid = relation.metaAgentGuid
+                AND (
+                    (:directory = 'ai_agent_status'
+                        AND agent.status = :value)
+                    OR
+                    (:directory = 'as_criticality_type'
+                        AND agent.criticality = :value)
+                )
+          )
+          OR (
+              :directory = 'as_status_type'
+              AND EXISTS (
+                  SELECT controlObject.guid
+                  FROM MetaControlObjectStateEntity controlObject
+                  WHERE controlObject.status = :value
+                    AND (
+                        (
+                            relation.metaAgentGuid IS NOT NULL
+                            AND EXISTS (
+                                SELECT agent.metaAgentGuid
+                                FROM MetaAiAgentStateEntity agent
+                                WHERE agent.metaAgentGuid = relation.metaAgentGuid
+                                  AND agent.moduleControlObjectId = controlObject.guid
+                            )
+                        )
+                        OR (
+                            relation.metaAgentGuid IS NULL
+                            AND controlObject.serviceDeskId = relation.ciSolution
+                            AND (
+                                SELECT COUNT(otherControlObject.guid)
+                                FROM MetaControlObjectStateEntity otherControlObject
+                                WHERE otherControlObject.serviceDeskId = relation.ciSolution
+                            ) = 1
+                        )
+                    )
+              )
+          )
+      )
+    """
+)
+fun findActiveInitiativeIdsByNsiValue(
+    @Param("directory") directory: String,
+    @Param("value") value: String
+): List<Long>
+
+/**
+ * Доступ к актуальным состояниям объектов управления EDAS.
+ */
+@Repository
+interface MetaControlObjectStateRepository :
+    JpaRepository<MetaControlObjectStateEntity, UUID> {
+
+    /**
+     * Возвращает объекты управления EDAS с указанным КЭ.
+     */
+    fun findAllByServiceDeskId(
+        serviceDeskId: String
+    ): List<MetaControlObjectStateEntity>
+
+    /**
+     * Пакетно возвращает объекты управления EDAS
+     * по набору КЭ локальных записей инициатив.
+     */
+    fun findAllByServiceDeskIdIn(
+        serviceDeskIds: Collection<String>
+    ): List<MetaControlObjectStateEntity>
+}
+
+/**
+ * Читает и записывает фактическую историю связанных AI-объектов инициативы.
+ *
+ * Kafka-сообщение не является событием пользовательской истории:
+ * запись создаётся только для инициатив, у которых после обработки
+ * сообщения изменились отображаемые данные.
+ *
+ * Для формирования снимков используются JPA-репозитории.
+ * Сравнение состояний выполняется по значениям отображаемых атрибутов,
+ * без учёта технических полей и исходного payload.
+ */
+@Service
+class MetaAiObjectsHistoryService(
+    private val aiAgentRepository: AIAgentRepository,
+    private val historyRepository: InitiativeAiObjectHistoryRepository,
+    private val userAccountService: UserAccountService,
+    private val messageProvider: MessageProvider,
+    private val initiativeMetaAiObjectRepository: InitiativeMetaAiObjectRepository,
+    private val metaAiAgentStateRepository: MetaAiAgentStateRepository,
+    private val metaControlObjectStateRepository: MetaControlObjectStateRepository,
+    private val metaNsiValueRepository: MetaNsiValueRepository
+) {
+
+    /**
+     * Отображаемое состояние связанного объекта инициативы.
+     */
+    data class VisibleObject(
+        val initiativeId: Long,
+        val objectId: Long,
+        val data: VisibleData
+    )
+
+    /**
+     * Набор отображаемых пользователю атрибутов.
+     *
+     * Не содержит JPA-сущностей, технических дат обработки,
+     * версий источников и raw payload.
+     *
+     * Благодаря data class сравнение состояний выполняется
+     * по значениям всех входящих в него полей.
+     */
+    data class VisibleData(
+        val guid: UUID?,
+        val ci: String?,
+        val name: String?,
+        val isAgent: Boolean?,
+        val gigausage: String?,
+        val syncStatus: String,
+        val metaLink: String?,
+        val agentCi: String?,
+        val description: String?,
+        val crossgoal: String?,
+        val agentStatus: String?,
+        val agentStatusName: String?,
+        val criticality: String?,
+        val criticalityName: String?,
+        val maturity: Int?,
+        val processAbsent: Boolean?,
+        val process: String?,
+        val cafo: UUID?,
+        val controlGuid: UUID?,
+        val controlName: String?,
+        val controlStatus: String?,
+        val controlStatusName: String?,
+        val pilotDate: Instant?,
+        val productionDate: Instant?,
+        val releaseName: String?,
+        val releaseUrl: String?
+    )
+
+    /**
+     * Формирует снимок отображаемых данных связанных объектов.
+     *
+     * Загружает действующие связи инициатив, состояния агентов META,
+     * объекты управления EDAS и необходимые значения НСИ.
+     *
+     * Все данные загружаются пакетно.
+     *
+     * Снимок не содержит ссылок на изменяемые JPA-сущности,
+     * поэтому может использоваться для сравнения состояния
+     * до и после обработки сообщения в одной транзакции.
+     *
+     * @param initiativeIds идентификаторы затронутых инициатив
+     * @return отображаемые состояния по идентификаторам связанных объектов
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    fun captureVisibleState(
+        initiativeIds: Set<Long>
+    ): Map<Long, VisibleObject> {
+        if (initiativeIds.isEmpty()) {
+            return emptyMap()
+        }
+
+        initiativeMetaAiObjectRepository.flush()
+
+        val relations = initiativeMetaAiObjectRepository
+            .findActiveByInitiativeIds(initiativeIds)
+
+        if (relations.isEmpty()) {
+            return emptyMap()
+        }
+
+        val metaAgentGuids = relations
+            .mapNotNull { it.metaAgentGuid }
+            .toSet()
+
+        val metaAgents = metaAiAgentStateRepository
+            .findAllById(metaAgentGuids)
+
+        val metaAgentsByGuid = metaAgents
+            .associateBy { it.metaAgentGuid }
+
+        val controlObjectGuids = metaAgents
+            .mapNotNull { it.moduleControlObjectId }
+            .toSet()
+
+        val controlObjectsByGuid = metaControlObjectStateRepository
+            .findAllById(controlObjectGuids)
+            .associateBy { it.guid }
+
+        val localCiSolutions = relations
+            .filter { it.metaAgentGuid == null }
+            .mapNotNull { it.ciSolution }
+            .toSet()
+
+        val controlObjectsByCi = if (localCiSolutions.isEmpty()) {
+            emptyMap()
+        } else {
+            metaControlObjectStateRepository
+                .findAllByServiceDeskIdIn(localCiSolutions)
+                .groupBy { it.serviceDeskId }
+        }
+
+        val controlObjects = (
+            controlObjectsByGuid.values +
+                controlObjectsByCi.values.flatten()
+            ).distinctBy { it.guid }
+
+        val nsiNames = loadNsiNames(
+            metaAgents = metaAgents,
+            controlObjects = controlObjects
+        )
+
+        return relations.associate { relation ->
+            val metaAgent = relation.metaAgentGuid
+                ?.let { metaAgentsByGuid[it] }
+
+            val controlObject = resolveControlObject(
+                relation = relation,
+                metaAgent = metaAgent,
+                controlObjectsByGuid = controlObjectsByGuid,
+                controlObjectsByCi = controlObjectsByCi
+            )
+
+            val visibleObject = VisibleObject(
+                initiativeId = requireNotNull(relation.initiative).id,
+                objectId = relation.id,
+                data = buildVisibleData(
+                    relation = relation,
+                    metaAgent = metaAgent,
+                    controlObject = controlObject,
+                    nsiNames = nsiNames
+                )
+            )
+
+            relation.id to visibleObject
+        }
+    }
+
+    /**
+     * Определяет объект управления EDAS для связанного объекта.
+     *
+     * Для META-bound записи поиск выполняется исключительно
+     * по moduleControlObjectId агента.
+     *
+     * Для самостоятельной локальной записи поиск выполняется
+     * по КЭ при наличии единственного совпадения.
+     *
+     * Если совпадений нет или их несколько, возвращается null.
+     */
+    private fun resolveControlObject(
+        relation: InitiativeMetaAiObjectEntity,
+        metaAgent: MetaAiAgentStateEntity?,
+        controlObjectsByGuid: Map<UUID, MetaControlObjectStateEntity>,
+        controlObjectsByCi: Map<String?, List<MetaControlObjectStateEntity>>
+    ): MetaControlObjectStateEntity? {
+        if (relation.metaAgentGuid != null) {
+            return metaAgent?.moduleControlObjectId
+                ?.let { controlObjectsByGuid[it] }
+        }
+
+        return relation.ciSolution
+            ?.let { controlObjectsByCi[it] }
+            ?.singleOrNull()
+    }
+
+    /**
+     * Пакетно загружает человекочитаемые значения справочников НСИ.
+     *
+     * Используются только три справочника текущего этапа:
+     * статус агента, критичность агента и статус объекта управления.
+     *
+     * Неактивные элементы справочников не используются.
+     */
+    private fun loadNsiNames(
+        metaAgents: Collection<MetaAiAgentStateEntity>,
+        controlObjects: Collection<MetaControlObjectStateEntity>
+    ): Map<MetaNsiValueId, String?> {
+        val nsiIds = mutableSetOf<MetaNsiValueId>()
+
+        metaAgents.forEach { metaAgent ->
+            metaAgent.status?.let { status ->
+                nsiIds.add(
+                    MetaNsiValueId(
+                        directory = AI_AGENT_STATUS_DIRECTORY,
+                        value = status
+                    )
+                )
+            }
+
+            metaAgent.criticality?.let { criticality ->
+                nsiIds.add(
+                    MetaNsiValueId(
+                        directory = CRITICALITY_DIRECTORY,
+                        value = criticality
+                    )
+                )
+            }
+        }
+
+        controlObjects.forEach { controlObject ->
+            controlObject.status?.let { status ->
+                nsiIds.add(
+                    MetaNsiValueId(
+                        directory = CONTROL_OBJECT_STATUS_DIRECTORY,
+                        value = status
+                    )
+                )
+            }
+        }
+
+        if (nsiIds.isEmpty()) {
+            return emptyMap()
+        }
+
+        return metaNsiValueRepository.findAllById(nsiIds)
+            .filter { it.isActive }
+            .associate { it.id to it.name }
+    }
+
+    /**
+     * Возвращает отображаемое наименование элемента справочника.
+     *
+     * Если соответствующий элемент ещё не получен или неактивен,
+     * возвращается null.
+     */
+    private fun resolveNsiName(
+        directory: String,
+        value: String?,
+        nsiNames: Map<MetaNsiValueId, String?>
+    ): String? {
+        if (value == null) {
+            return null
+        }
+
+        return nsiNames[
+            MetaNsiValueId(
+                directory = directory,
+                value = value
+            )
+        ]
+    }
+
+    /**
+     * Формирует неизменяемый снимок отображаемых данных объекта.
+     *
+     * Использует проекционные поля связи, актуальное состояние
+     * агента META, сведения EDAS и расшифровки НСИ.
+     *
+     * Даты сравниваются как моменты времени, независимо
+     * от часового пояса, в котором они были получены.
+     */
+    private fun buildVisibleData(
+        relation: InitiativeMetaAiObjectEntity,
+        metaAgent: MetaAiAgentStateEntity?,
+        controlObject: MetaControlObjectStateEntity?,
+        nsiNames: Map<MetaNsiValueId, String?>
+    ): VisibleData {
+        val productionReleaseName = controlObject
+            ?.releaseNameProduction
+            ?.takeIf { it.isNotEmpty() }
+
+        val trialReleaseName = controlObject
+            ?.releaseNameTrial
+            ?.takeIf { it.isNotEmpty() }
+
+        val releaseName = productionReleaseName
+            ?: trialReleaseName
+
+        val releaseUrl = when {
+            productionReleaseName != null ->
+                controlObject?.releaseUrlProduction
+
+            trialReleaseName != null ->
+                controlObject?.releaseUrlTrial
+
+            else -> null
+        }
+
+        return VisibleData(
+            guid = relation.metaAgentGuid,
+            ci = relation.ciSolution,
+            name = relation.name,
+            isAgent = relation.isAgent,
+            gigausage = relation.gigausage,
+            syncStatus = relation.syncStatus.name,
+            metaLink = relation.metaLink,
+            agentCi = metaAgent?.ci,
+            description = metaAgent?.description,
+            crossgoal = metaAgent?.crossgoal,
+            agentStatus = metaAgent?.status,
+            agentStatusName = resolveNsiName(
+                directory = AI_AGENT_STATUS_DIRECTORY,
+                value = metaAgent?.status,
+                nsiNames = nsiNames
+            ),
+            criticality = metaAgent?.criticality,
+            criticalityName = resolveNsiName(
+                directory = CRITICALITY_DIRECTORY,
+                value = metaAgent?.criticality,
+                nsiNames = nsiNames
+            ),
+            maturity = metaAgent?.maturity,
+            processAbsent = metaAgent?.processAbsent,
+            process = metaAgent?.process
+                ?.takeUnless { it.isNull }
+                ?.toString(),
+            cafo = metaAgent?.cafoLinkId,
+            controlGuid = controlObject?.guid,
+            controlName = controlObject?.shortName
+                ?.takeIf { it.isNotEmpty() }
+                ?: controlObject?.fullName,
+            controlStatus = controlObject?.status,
+            controlStatusName = resolveNsiName(
+                directory = CONTROL_OBJECT_STATUS_DIRECTORY,
+                value = controlObject?.status,
+                nsiNames = nsiNames
+            ),
+            pilotDate = controlObject
+                ?.releasedInPilotOperationDate
+                ?.toInstant(),
+            productionDate = controlObject
+                ?.releasedInProductionOperationDate
+                ?.toInstant(),
+            releaseName = releaseName,
+            releaseUrl = releaseUrl
+        )
+    }
+
+    /**
+     * Возвращает инициативы, в карточках которых используется
+     * указанное значение справочника META НСИ.
+     *
+     * Используется перед сохранением новой версии элемента НСИ
+     * для определения области возможных пользовательских изменений.
+     *
+     * @param directory техническое имя справочника
+     * @param value идентификатор элемента справочника
+     * @return идентификаторы затронутых инициатив
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    fun affectedByNsi(
+        directory: String,
+        value: String
+    ): Set<Long> {
+        if (directory !in SUPPORTED_NSI_DIRECTORIES) {
+            return emptySet()
+        }
+
+        initiativeMetaAiObjectRepository.flush()
+
+        return initiativeMetaAiObjectRepository
+            .findActiveInitiativeIdsByNsiValue(
+                directory = directory,
+                value = value
+            )
+            .toSet()
+    }
+
+    /**
+     * Определяет фактически изменившиеся объекты инициатив.
+     *
+     * Учитывает создание новых связей, изменение отображаемых
+     * атрибутов, снятие связей и перенос между инициативами.
+     *
+     * Один объект учитывается не более одного раза
+     * в рамках одной инициативы.
+     */
+    private fun calculateChanges(
+        before: Map<Long, VisibleObject>,
+        after: Map<Long, VisibleObject>
+    ): Map<Long, Set<Long>> {
+        val changes = mutableMapOf<Long, MutableSet<Long>>()
+
+        (before.keys + after.keys).forEach { objectId ->
+            val previousState = before[objectId]
+            val currentState = after[objectId]
+
+            if (previousState != currentState) {
+                val affectedInitiativeIds = listOfNotNull(
+                    previousState?.initiativeId,
+                    currentState?.initiativeId
+                ).distinct()
+
+                affectedInitiativeIds.forEach { initiativeId ->
+                    changes.getOrPut(initiativeId) {
+                        linkedSetOf()
+                    }.add(objectId)
+                }
+            }
+        }
+
+        return changes
+    }
+
+    /**
+     * Сохраняет события автоматической синхронизации META.
+     *
+     * Формирует актуальное состояние объектов и сравнивает
+     * его с состоянием до обработки сообщения.
+     *
+     * Для каждой изменившейся инициативы создаётся одно
+     * событие META_SYNC с количеством изменённых объектов.
+     *
+     * Время последней синхронизации обновляется только
+     * у фактически изменившихся действующих META-bound записей.
+     *
+     * Все изменения сохраняются в транзакции вызывающего сервиса.
+     *
+     * @param before состояние объектов до синхронизации
+     * @param initiativeIds идентификаторы затронутых инициатив
+     * @return количество инициатив, для которых создана история
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    fun writeMetaSyncEvents(
+        before: Map<Long, VisibleObject>,
+        initiativeIds: Set<Long>
+    ): Int {
+        val after = captureVisibleState(initiativeIds)
+
+        val changes = calculateChanges(
+            before = before,
+            after = after
+        )
+
+        if (changes.isEmpty()) {
+            return 0
+        }
+
+        val changedObjectIds = changes.values
+            .flatten()
+            .toSet()
+            .intersect(after.keys)
+
+        if (changedObjectIds.isNotEmpty()) {
+            val now = OffsetDateTime.now(ZoneOffset.UTC)
+
+            initiativeMetaAiObjectRepository
+                .findAllById(changedObjectIds)
+                .filter { relation ->
+                    relation.isActive &&
+                        relation.metaAgentGuid != null
+                }
+                .forEach { relation ->
+                    relation.lastSyncAt = now
+                }
+        }
+
+        changes.forEach { (initiativeId, objectIds) ->
+            saveEvent(
+                initiativeId = initiativeId,
+                count = objectIds.size,
+                type = InitiativeAiObjectEventType.META_SYNC,
+                userId = null
+            )
+        }
+
+        return changes.size
+    }
+
+    /**
+     * Создаёт событие ручного изменения КЭ инициативы.
+     *
+     * Если редактируемый набор КЭ фактически не изменился,
+     * событие истории не создаётся.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    fun writeManualEvent(
+        initiativeId: Long,
+        changedObjectsCount: Int,
+        userId: String
+    ) {
+        if (changedObjectsCount > 0) {
+            saveEvent(
+                initiativeId = initiativeId,
+                count = changedObjectsCount,
+                type = InitiativeAiObjectEventType.MANUAL,
+                userId = userId
+            )
+        }
+    }
+
+    /**
+     * Сохраняет событие истории изменений связанных объектов.
+     */
+    private fun saveEvent(
+        initiativeId: Long,
+        count: Int,
+        type: InitiativeAiObjectEventType,
+        userId: String?
+    ) {
+        val initiative = aiAgentRepository
+            .findById(initiativeId)
+            .orElseThrow()
+
+        historyRepository.save(
+            InitiativeAiObjectHistoryEntity(
+                initiative = initiative,
+                fileUploadId = null,
+                changedObjectsCount = count,
+                eventType = type,
+                createdBy = userId,
+                createdByName = null
+            )
+        )
+    }
+
+    /**
+     * Возвращает историю изменений связанных AI-объектов инициативы.
+     *
+     * История сортируется по createdAt DESC, id DESC.
+     * ФИО редакторов получаются одним запросом в prm-auth.
+     *
+     * @param initiativeId идентификатор инициативы
+     * @param page номер страницы, начиная с 0
+     * @param size количество элементов на странице, от 1 до 100
+     * @return страница истории изменений
+     */
+    fun getHistory(
+        initiativeId: Long,
+        page: Int,
+        size: Int
+    ): Page<MetaAiObjectHistoryResponse> {
+        if (initiativeId <= 0 || page < 0 || size !in 1..100) {
+            throw AiBadRequestException(
+                errorCode = IncorrectInputValue,
+                message = IncorrectInputValue
+            )
+        }
+
+        aiAgentRepository.findByIdOrNull(initiativeId)
+            ?.takeIf { it.disabled != true }
+            ?: throw AiNotFoundException(
+                errorCode = INITIATIVE_NOT_FOUND,
+                message = messageProvider[INITIATIVE_NOT_FOUND]
+            )
+
+        val pageable = PageRequest.of(
+            page,
+            size,
+            Sort.by(
+                Sort.Order.desc("createdAt"),
+                Sort.Order.desc("id")
+            )
+        )
+
+        val historyPage = historyRepository
+            .findByInitiativeId(initiativeId, pageable)
+
+        val userIds = historyPage.content
+            .mapNotNull { it.createdBy?.toLongOrNull() }
+            .toSet()
+
+        val usersById = if (userIds.isEmpty()) {
+            emptyMap()
+        } else {
+            userAccountService.getUsersByIds(userIds)
+        }
+
+        return historyPage.map { history ->
+            val userId = history.createdBy?.toLongOrNull()
+
+            val editor = resolveEditor(
+                history = history,
+                userId = userId,
+                usersById = usersById
+            )
+
+            MetaAiObjectHistoryResponse(
+                id = history.id,
+                eventAt = requireNotNull(history.createdAt) {
+                    "Не указана дата события истории ${history.id}"
+                },
+                eventType = history.eventType,
+                changedObjectsCount = history.changedObjectsCount,
+                message = buildMessage(history),
+                editor = editor
+            )
+        }
+    }
+
+    /**
+     * Определяет редактора события истории.
+     *
+     * Для автоматической синхронизации редактором является META.
+     * Для ручных изменений и файлового импорта используется
+     * информация об исходном пользователе.
+     */
+    private fun resolveEditor(
+        history: InitiativeAiObjectHistoryEntity,
+        userId: Long?,
+        usersById: Map<Long, UserAccountDto>
+    ): String {
+        if (history.eventType == InitiativeAiObjectEventType.META_SYNC) {
+            return META_EDITOR
+        }
+
+        return userId
+            ?.let { usersById[it] }
+            ?.let { userAccount ->
+                userAccountService.getFullName(userAccount)
+            }
+            ?: history.createdByName?.takeIf { it.isNotBlank() }
+            ?: history.createdBy
+            ?: ""
+    }
+
+    /**
+     * Формирует пользовательское описание события истории.
+     */
+    private fun buildMessage(
+        history: InitiativeAiObjectHistoryEntity
+    ): String {
+        val count = history.changedObjectsCount
+
+        val objectWord = if (
+            count % 10 == 1 && count % 100 != 11
+        ) {
+            "объекту"
+        } else {
+            "объектам"
+        }
+
+        return when (history.eventType) {
+            InitiativeAiObjectEventType.FILE_IMPORT,
+            InitiativeAiObjectEventType.META_SYNC ->
+                "Получены новые сведения по $count $objectWord инициативы"
+
+            InitiativeAiObjectEventType.MANUAL ->
+                "Изменены КЭ связанных объектов инициативы: $count"
+        }
+    }
+
+    private companion object {
+
+        const val META_EDITOR = "META"
+
+        const val AI_AGENT_STATUS_DIRECTORY = "ai_agent_status"
+
+        const val CRITICALITY_DIRECTORY = "as_criticality_type"
+
+        const val CONTROL_OBJECT_STATUS_DIRECTORY = "as_status_type"
+
+        val SUPPORTED_NSI_DIRECTORIES = setOf(
+            AI_AGENT_STATUS_DIRECTORY,
+            CRITICALITY_DIRECTORY,
+            CONTROL_OBJECT_STATUS_DIRECTORY
+        )
+    }
+}
+
 package ru.sber.prm.integration.meta
 
 import org.assertj.core.api.Assertions.assertThat
