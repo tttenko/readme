@@ -1,385 +1,758 @@
 ```java
 
-Выбираем вариант №1.
+package ru.sber.prm.integration.meta
 
-Исправь master-changelog.xml:
-- Замени ссылку на несуществующий файл актуальным alter_initiative_meta_ai_object_01.xml.
-- Подключи alter_initiative_meta_ai_object_02.xml.
-- Проверь последовательность применения миграций и зависимости между ними.
-- Проверь, не применялись ли переименованные changeSet ранее под старым путём. Если применялись, необходимо сохранить их идентичность через logicalFilePath.
-- Не изменяй содержимое существующих changeSet и бизнес-логику приложения.
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.core.io.ClassPathResource
+import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.jdbc.core.RowMapper
+import org.springframework.test.annotation.DirtiesContext
+import org.springframework.test.context.ActiveProfiles
+import org.springframework.transaction.support.TransactionTemplate
+import ru.sber.prm.entity.AIAgentEntity
+import ru.sber.prm.entity.InitiativeMetaAiObjectEntity
+import ru.sber.prm.entity.JiraIssueEntity
+import ru.sber.prm.entity.enums.InitiativeAiObjectEventType
+import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSource
+import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSyncStatus
+import ru.sber.prm.integration.AbstractJUnitIntegrationTest
+import ru.sber.prm.repository.AIAgentRepository
+import ru.sber.prm.repository.InitiativeMetaAiObjectRepository
+import ru.sber.prm.repository.JiraIssueRepository
+import ru.sber.prm.repository.meta.MetaAiAgentStateRepository
+import ru.sber.prm.repository.meta.MetaControlObjectStateRepository
+import ru.sber.prm.repository.meta.MetaNsiValueRepository
+import ru.sber.prm.service.meta.MetaAiAgentService
+import ru.sber.prm.service.meta.MetaControlObjectService
+import ru.sber.prm.service.meta.MetaNsiService
+import tools.jackson.databind.node.ObjectNode
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
+import java.util.UUID
 
-После этого продолжай реализацию и запуск интеграционного теста Happy Path согласно предыдущей инструкции.
-# Реализация интеграционного теста META — Happy Path
 
-## 1. Цель задачи
+/**
+ * Интеграционный Happy Path: реальные сервисы, JPA, Liquibase и Embedded PostgreSQL.
+ * Kafka, Feign и авторизация внутренних HTTP-методов не входят в область теста.
+ */
+@ActiveProfiles("integration-test")
+@DirtiesContext(
+    classMode = DirtiesContext.ClassMode.AFTER_CLASS,
+)
+class MetaAiObjectSynchronizationIntegrationTest : AbstractJUnitIntegrationTest() {
 
-Необходимо реализовать интеграционный тест Happy Path для функциональности автоматической синхронизации ИИ-агентов META, объектов управления EDAS и справочников META НСИ с инициативами в микросервисе `prm-ai-backend`.
+    @Autowired
+    private lateinit var metaAiAgentService: MetaAiAgentService
 
-Основная бизнес-логика уже реализована. Необходимо проверить её фактическую работоспособность на Embedded PostgreSQL без подключения к DEV БД, реальной Kafka, СберМоку и микросервису `prm-integr`.
+    @Autowired
+    private lateinit var metaControlObjectService: MetaControlObjectService
 
-## 2. Предварительное изучение проекта
+    @Autowired
+    private lateinit var metaNsiService: MetaNsiService
 
-Перед написанием теста изучи:
+    @Autowired
+    private lateinit var aiAgentRepository: AIAgentRepository
 
-- AGENTS.md и действующие инструкции проекта.
-- AbstractJUnitIntegrationTest.
-- IntegrationTestConfig.
-- Существующие интеграционные тесты Jira FR1 и FR2.
-- Способы создания тестовых инициатив и связанных Jira-задач.
-- Реализацию SqlExecutor.
-- Существующие SQL-скрипты очистки.
-- InternalMetaIntegrationController.
-- MetaAiAgentService.
-- MetaControlObjectService.
-- MetaNsiService.
-- MetaAiObjectSynchronizationService.
-- MetaAiObjectsHistoryService.
-- MetaSnapshotLockService.
-- MetaSnapshotVersionPolicy.
-- MetaPayloadMapper.
-- Сущности и репозитории, участвующие в синхронизации.
-- Актуальные Liquibase-миграции.
+    @Autowired
+    private lateinit var initiativeMetaAiObjectRepository: InitiativeMetaAiObjectRepository
 
-Не придумывай названия методов, пакетов, полей сущностей и сигнатуры конструкторов. Используй фактический код проекта.
+    @Autowired
+    private lateinit var jiraIssueRepository: JiraIssueRepository
 
-Придерживайся существующего стиля написания интеграционных тестов.
+    @Autowired
+    private lateinit var metaAiAgentStateRepository: MetaAiAgentStateRepository
 
-## 3. Общие требования
+    @Autowired
+    private lateinit var metaControlObjectStateRepository: MetaControlObjectStateRepository
 
-Создай интеграционный тест `MetaAiObjectSynchronizationIntegrationTest`, наследующийся от `AbstractJUnitIntegrationTest`.
+    @Autowired
+    private lateinit var metaNsiValueRepository: MetaNsiValueRepository
 
-Используй существующую инфраструктуру:
+    @Autowired
+    private lateinit var jdbcTemplate: JdbcTemplate
 
-- SpringBootTest;
-- Embedded PostgreSQL ZONKY;
-- Liquibase;
-- JUnit 5;
-- MockMvc;
-- MockK только для необходимых внешних зависимостей;
-- существующий ObjectMapper;
-- существующие Repository и Entity.
+    @Autowired
+    private lateinit var transactionTemplate: TransactionTemplate
 
-Не создавай новую базовую конфигурацию интеграционных тестов без объективной необходимости.
+    private var initiativeId: Long = 0L
+    private var manualObjectId: Long = 0L
+    private var automaticObjectId: Long = 0L
 
-Запрещено мокировать сервисы синхронизации, репозитории, мапперы META, транзакционную логику и PostgreSQL.
+    /**
+     * Перед сценарием очищаются только данные этого теста,
+     * создаётся тестовая инициатива с ручной строкой AI-объекта
+     * и проверяется отсутствие snapshots META, EDAS и НСИ.
+     */
+    @BeforeEach
+    fun setUp() {
+        cleanupTestData()
 
-Не добавляй Embedded Kafka, Testcontainers и новые Maven-зависимости без необходимости.
+        transactionTemplate.executeWithoutResult { prepareInitiative() }
 
-Не используй @Transactional на тестовом методе или классе, если это приводит к объединению отдельных операций в одну тестовую транзакцию. Необходимо проверить реальные границы транзакций и сохранение данных после их завершения.
+        assertSnapshotsAbsent()
+    }
 
-## 4. Точка входа тестирования
+    /**
+     * После сценария удаляются только данные этого теста.
+     */
+    @AfterEach
+    fun tearDown() {
+        cleanupTestData()
+    }
 
-Предпочтительно отправлять JSON через MockMvc в существующие endpoints:
+    /**
+     * Сквозной сценарий первичного сопоставления агента META с инициативой.
+     */
+    @Test
+    fun `should link manually created initiative to META AI agent after EDAS arrives`() {
+        val eventsBeforeScenario = metaSyncEventCount()
 
-- POST /internal/v1/meta/ai-agents
-- POST /internal/v1/meta/edas/control-objects
-- POST /internal/v1/meta/nsi/items
+        assertThat(eventsBeforeScenario)
+            .describedAs("Перед сценарием у тестовой инициативы не должно быть истории META_SYNC")
+            .isZero()
 
-Использовать существующие механизмы авторизации интеграционных тестов.
+        assertNewMetaSyncEvent("AI Agent") { receiveAiAgent() }
+        assertStateAfterAiAgent()
 
-При необходимости настроить `prm-auth.introspect-integration-enabled=true` в свойствах теста.
+        assertNewMetaSyncEvent("EDAS") { receiveControlObject() }
+        assertStateAfterControlObject()
 
-Если вызов внутренних endpoints требует недоступной внешней инфраструктуры авторизации, используй прямой вызов реальных сервисов с передачей ObjectNode. Не отключай проверки безопасности в production-коде.
+        receiveNsiItems()
+        assertStateAfterNsi()
 
-Если используется прямой вызов сервисов, явно укажи это в итоговом отчёте.
+        assertMetaSyncHistory()
 
-## 5. Подготовка тестовых данных
+        assertFinalDatabaseState()
+    }
 
-Создай тестовую инициативу средствами существующей инфраструктуры интеграционных тестов.
+    /**
+     * Создаёт тестовую CROSSGOAL-инициативу, её Jira-связь
+     * и исходную ручную строку связанного AI-объекта с исходным КЭ.
+     *
+     * Ручная строка существует до первого сообщения META
+     * и не должна удаляться при последующей автоматической синхронизации.
+     */
+    private fun prepareInitiative() {
+        val initiative = aiAgentRepository.saveAndFlush(
+            AIAgentEntity(
+                agentId = CROSSGOAL_KEY,
+                agentName = MANUAL_INITIATIVE_NAME,
+                agentJiraUrl = CROSSGOAL_KEY,
+            ).apply {
+                disabled = false
+                created = LocalDateTime.now()
+            }
+        )
 
-Используй следующие бизнес-идентификаторы:
+        initiativeId = initiative.id
 
-- CROSSGOAL инициативы: CROSSGOAL-12345.
-- Исходный ручной КЭ: CI00000001.
-- GUID агента META: 550e8400-e29b-41d4-a716-446655440001.
-- GUID объекта EDAS: 550e8400-e29b-41d4-a716-446655440000.
-- Номер агента META: AG-00000001.
-- GigaUsage ID: GIGAUSAGE-001.
+        jiraIssueRepository.saveAndFlush(
+            JiraIssueEntity(
+                agent = initiative,
+                type = JIRA_INITIATIVE_TYPE,
+                project = CROSSGOAL_PROJECT,
+                jiraKey = CROSSGOAL_KEY,
+                jiraId = CROSSGOAL_JIRA_ID,
+                jiraUrl = "$SIGMA_JIRA_URL_PREFIX$CROSSGOAL_KEY",
+            )
+        )
 
-Подготовь корректную Jira-связь инициативы согласно существующей модели данных.
+        val manualObject = initiativeMetaAiObjectRepository.saveAndFlush(
+            InitiativeMetaAiObjectEntity(
+                initiative = initiative,
+                crossgoal = null,
+                name = MANUAL_INITIATIVE_NAME,
+                isAgent = false,
+                gigausage = null,
+                ciSolution = MANUAL_CI_SOLUTION,
+                manualCiSolution = MANUAL_CI_SOLUTION,
+                source = InitiativeMetaAiObjectSource.MANUAL,
+                isActive = true,
+                metaAgentGuid = null,
+                syncStatus = InitiativeMetaAiObjectSyncStatus.PENDING_SYNC,
+            )
+        )
 
-Создай локальную запись initiative_meta_ai_object:
+        manualObjectId = manualObject.id
+    }
 
-- source = MANUAL;
-- ci_solution = CI00000001;
-- manual_ci_solution = CI00000001;
-- meta_agent_guid = null;
-- sync_status = PENDING_SYNC;
-- is_active = true.
+    /**
+     * Шаг 1. Приём сообщения ИИ-агента META.
+     */
+    private fun receiveAiAgent() {
+        metaAiAgentService.synchronize(readJson(AI_AGENT_JSON))
+    }
 
-Сохрани ID инициативы и ID ручной записи для последующих assertions.
+    /**
+     * Шаг 2. Приём сообщения об объекте управления EDAS.
+     */
+    private fun receiveControlObject() {
+        metaControlObjectService.synchronize(readJson(EDAS_CONTROL_OBJECT_JSON))
+    }
 
-Убедись, что тестовые snapshots META, EDAS и НСИ отсутствуют перед началом сценария.
+    /**
+     * Шаг 3. Приём сообщений справочников META НСИ.
+     */
+    private fun receiveNsiItems() {
+        val messages = listOf(
+            NSI_AGENT_STATUS_JSON to NsiExpectation(NSI_AGENT_STATUS_DIRECTORY, AGENT_STATUS_GUID.toString(), AGENT_STATUS_NAME),
+            NSI_CRITICALITY_JSON to NsiExpectation(NSI_CRITICALITY_DIRECTORY, CRITICALITY_GUID.toString(), CRITICALITY_NAME),
+            NSI_CONTROL_OBJECT_STATUS_JSON to NsiExpectation(NSI_CONTROL_OBJECT_STATUS_DIRECTORY, CONTROL_OBJECT_STATUS_GUID.toString(), CONTROL_OBJECT_STATUS_NAME),
+        )
 
-## 6. JSON-сообщения
+        messages.forEach { (path, expectation) ->
+            assertNewMetaSyncEvent(expectation.directory) {
+                metaNsiService.synchronize(readJson(path))
+            }
+            assertThat(resolveNsiName(expectation.directory, expectation.value))
+                .describedAs("Расшифровка НСИ: ${expectation.directory}")
+                .isEqualTo(expectation.name)
+        }
+    }
 
-Размести JSON-файлы в `src/test/resources/integration/json/meta/`.
+    /**
+     * Проверяет состояние после прихода ИИ-агента: snapshot сохранён,
+     * создана автоматическая связь PARTIAL, ручная строка сохранена.
+     *
+     * Проверки выполняются в отдельных транзакциях,
+     * после завершения транзакции синхронизации.
+     */
+    private fun assertStateAfterAiAgent() {
+        val agent = requireNotNull(
+            transactionTemplate.execute { metaAiAgentStateRepository.findById(META_AGENT_GUID).orElse(null) }
+        ) {
+            "Snapshot ИИ-агента META должен быть сохранён"
+        }
 
-Сообщения должны соответствовать согласованным контрактам Kafka.
+        assertThat(agent.ci).isEqualTo(AGENT_NUMBER)
+        assertThat(agent.crossgoal).isEqualTo(CROSSGOAL_KEY)
+        assertThat(agent.name).isEqualTo(AGENT_NAME)
+        assertThat(agent.description).isEqualTo(AGENT_DESCRIPTION)
+        assertThat(agent.isAgent == true).describedAs("isAgent").isTrue()
+        assertThat(agent.gigausage).isEqualTo(GIGAUSAGE_ID)
+        assertThat(agent.maturity).isEqualTo(AGENT_MATURITY)
+        assertThat(agent.status).isEqualTo(AGENT_STATUS_GUID.toString())
+        assertThat(agent.criticality).isEqualTo(CRITICALITY_GUID.toString())
+        assertThat(agent.moduleControlObjectId).isEqualTo(CONTROL_OBJECT_GUID)
+        assertThat(agent.processAbsent == true).describedAs("processAbsent").isTrue()
+        assertEquals(readJson(AI_AGENT_JSON).get("process"), agent.process, "Массив процессов")
+        assertThat(agent.g1LlmUsage == true).describedAs("g1LlmUsage").isTrue()
+        assertThat(agent.g2ExternalSources == true).describedAs("g2ExternalSources").isTrue()
+        assertThat(agent.g3ToolsSelect == true).describedAs("g3ToolsSelect").isTrue()
+        assertThat(agent.g4AgentCycle == true).describedAs("g4AgentCycle").isTrue()
+        assertThat(agent.g5Reproducibility == true).describedAs("g5Reproducibility").isTrue()
+        assertThat(agent.sourceChangedAt.toInstant()).isEqualTo(SNAPSHOT_VERSION.toInstant())
+        assertEquals(readJson(AI_AGENT_JSON), agent.rawPayload, "Полный raw_payload AI")
+        assertThat(agent.receivedAt).isNotNull()
 
-### Файл ai-agent.json
+        val rows = findObjectRows()
 
-```json
-{
-  "id": "550e8400-e29b-41d4-a716-446655440001",
-  "ci": "AG-00000001",
-  "crossgoal": "CROSSGOAL-12345",
-  "name": "Тестовый ИИ-агент META",
-  "description": "Проверка автоматической синхронизации",
-  "is_agent": true,
-  "gigausage": "GIGAUSAGE-001",
-  "maturity": 500,
-  "status": "550e8400-e29b-41d4-a716-446655440002",
-  "criticality": "550e8400-e29b-41d4-a716-446655440003",
-  "module_control_object_id": "550e8400-e29b-41d4-a716-446655440000",
-  "process_absent": true,
-  "process": [],
-  "g1_llm_usage": true,
-  "g2_external_sources": true,
-  "g3_tools_select": true,
-  "g4_agent_cycle": true,
-  "g5_reproducibility": true,
-  "date_last_change": "2026-12-04T09:00:00Z"
+        val manual = rows.single { it.id == manualObjectId }
+
+        assertThat(manual.isActive)
+            .describedAs("Исходная ручная строка не должна удаляться до прихода EDAS")
+            .isTrue()
+        assertThat(manual.source).isEqualTo(InitiativeMetaAiObjectSource.MANUAL)
+        assertThat(manual.metaAgentGuid)
+            .describedAs("Ручную строку нельзя связывать с агентом только по CROSSGOAL")
+            .isNull()
+        assertThat(manual.manualCiSolution).isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(manual.syncStatus).isEqualTo(InitiativeMetaAiObjectSyncStatus.PENDING_SYNC)
+
+        val automatic = rows.single { it.source == InitiativeMetaAiObjectSource.META_SYNC }
+        automaticObjectId = automatic.id
+
+        assertThat(automatic.isActive).describedAs("Автоматическая связь должна быть действующей").isTrue()
+        assertThat(automatic.metaAgentGuid).isEqualTo(META_AGENT_GUID)
+        assertThat(automatic.crossgoal).isEqualTo(CROSSGOAL_KEY)
+        assertThat(automatic.syncStatus)
+            .describedAs("Без EDAS КЭ не определён, поэтому статус PARTIAL")
+            .isEqualTo(InitiativeMetaAiObjectSyncStatus.PARTIAL)
+        assertThat(automatic.ciSolution)
+            .describedAs("КЭ автоматической записи отсутствует до прихода EDAS")
+            .isNull()
+        assertThat(automatic.name).isEqualTo(AGENT_NAME)
+        assertThat(automatic.isAgent == true).describedAs("isAgent").isTrue()
+        assertThat(automatic.gigausage).isEqualTo(GIGAUSAGE_ID)
+
+        assertThat(rows.filter { it.isActive }).describedAs("У инициативы две действующие строки: ручная и автоматическая").hasSize(2)
+        assertThat(activeRelationCountByGuid()).isEqualTo(1)
+    }
+
+    /**
+     * Проверяет состояние после прихода EDAS: snapshot объекта управления сохранён,
+     * GUID агента привязан к исходной ручной строке, статус SYNCED.
+     */
+    private fun assertStateAfterControlObject() {
+        val controlObject = requireNotNull(
+            transactionTemplate.execute {
+                metaControlObjectStateRepository.findById(CONTROL_OBJECT_GUID).orElse(null)
+            }
+        ) {
+            "Snapshot объекта управления EDAS должен быть сохранён"
+        }
+
+        assertThat(controlObject.kafkaId).isEqualTo(EDAS_KAFKA_ID)
+        assertThat(controlObject.code).isEqualTo(EDAS_CODE)
+        assertThat(controlObject.serviceDeskId).isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(controlObject.shortName).isEqualTo(EDAS_SHORT_NAME)
+        assertThat(controlObject.fullName).isEqualTo(EDAS_FULL_NAME)
+        assertThat(controlObject.status).isEqualTo(CONTROL_OBJECT_STATUS_GUID.toString())
+        assertThat(controlObject.aiTechnologies == true).describedAs("aiTechnologies").isTrue()
+        assertThat(controlObject.releasedInPilotOperationDate?.toInstant()).isEqualTo(EDAS_PILOT_DATE.toInstant())
+        assertThat(controlObject.releasedInProductionOperationDate?.toInstant()).isEqualTo(EDAS_PRODUCTION_DATE.toInstant())
+        assertThat(controlObject.releaseNameProduction).isEqualTo(EDAS_RELEASE_NAME)
+        assertThat(controlObject.releaseUrlProduction).isEqualTo(EDAS_RELEASE_URL)
+        assertThat(controlObject.dateCreate?.toInstant()).isEqualTo(EDAS_CREATE_DATE.toInstant())
+        assertThat(controlObject.dateLastChange.toInstant()).isEqualTo(SNAPSHOT_VERSION.toInstant())
+        assertEquals(readJson(EDAS_CONTROL_OBJECT_JSON), controlObject.rawPayload, "Полный raw_payload EDAS")
+
+        val rows = findObjectRows()
+
+        val linked = rows.single { it.id == manualObjectId }
+
+        assertThat(linked.source)
+            .describedAs("При сопоставлении ручная строка изменяется, но не заменяется автоматической")
+            .isEqualTo(InitiativeMetaAiObjectSource.MANUAL)
+        assertThat(linked.metaAgentGuid)
+            .describedAs("GUID агента META должен быть привязан к исходной ручной строке")
+            .isEqualTo(META_AGENT_GUID)
+        assertThat(linked.ciSolution).isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(linked.manualCiSolution)
+            .describedAs("Исходный ручной КЭ должен сохраниться")
+            .isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(linked.syncStatus).isEqualTo(InitiativeMetaAiObjectSyncStatus.SYNCED)
+        assertThat(linked.lastSyncAt).isNotNull()
+        assertThat(linked.name).isEqualTo(AGENT_NAME)
+        assertThat(linked.isAgent == true).describedAs("isAgent").isTrue()
+        assertThat(linked.gigausage).isEqualTo(GIGAUSAGE_ID)
+        assertThat(linked.isActive == true).describedAs("isActive").isTrue()
+
+        val activeRows = rows.filter { it.isActive }
+
+        assertThat(activeRows).describedAs("У инициативы остаётся ровно одна действующая запись").hasSize(1)
+        assertThat(activeRows.single().id).isEqualTo(manualObjectId)
+
+        val partialAutomatic = rows.single { it.id == automaticObjectId }
+        assertThat(partialAutomatic.source).isEqualTo(InitiativeMetaAiObjectSource.META_SYNC)
+        assertThat(partialAutomatic.isActive)
+            .describedAs("Ранее созданная PARTIAL-запись должна быть деактивирована")
+            .isFalse()
+
+        assertThat(activeRelationCountByGuid()).isEqualTo(1)
+    }
+
+    /**
+     * Проверяет состояние после прихода справочников: три значения НСИ сохранены,
+     * связь агента осталась SYNCED, новые связи не появились.
+     */
+    private fun assertStateAfterNsi() {
+        val expectedDirectories = listOf(
+            NsiExpectation(NSI_AGENT_STATUS_DIRECTORY, AGENT_STATUS_GUID.toString(), AGENT_STATUS_NAME),
+            NsiExpectation(NSI_CRITICALITY_DIRECTORY, CRITICALITY_GUID.toString(), CRITICALITY_NAME),
+            NsiExpectation(NSI_CONTROL_OBJECT_STATUS_DIRECTORY, CONTROL_OBJECT_STATUS_GUID.toString(), CONTROL_OBJECT_STATUS_NAME),
+        )
+
+        val storedValues = transactionTemplate.execute {
+            metaNsiValueRepository.findAll()
+                .filter { stored ->
+                    expectedDirectories.any { it.directory == stored.id.directory && it.value == stored.id.value }
+                }
+        }.orEmpty()
+
+        assertThat(storedValues)
+            .describedAs("В meta_nsi_value сохранены три ожидаемые записи")
+            .hasSize(expectedDirectories.size)
+
+        expectedDirectories.forEach { expectation ->
+            val stored = storedValues.single {
+                it.id.directory == expectation.directory && it.id.value == expectation.value
+            }
+
+            assertThat(stored.id.value).isEqualTo(expectation.value)
+            assertThat(stored.name).isEqualTo(expectation.name)
+            assertThat(stored.sourceChangedAt?.toInstant()).isEqualTo(SNAPSHOT_VERSION.toInstant())
+            assertThat(stored.isActive == true).describedAs("isActive").isTrue()
+        }
+
+        assertThat(resolveNsiName(NSI_AGENT_STATUS_DIRECTORY, AGENT_STATUS_GUID.toString())).isEqualTo(AGENT_STATUS_NAME)
+        assertThat(resolveNsiName(NSI_CRITICALITY_DIRECTORY, CRITICALITY_GUID.toString())).isEqualTo(CRITICALITY_NAME)
+        assertThat(resolveNsiName(NSI_CONTROL_OBJECT_STATUS_DIRECTORY, CONTROL_OBJECT_STATUS_GUID.toString()))
+            .isEqualTo(CONTROL_OBJECT_STATUS_NAME)
+
+        val activeRows = findObjectRows().filter { it.isActive }
+
+        assertThat(activeRows).describedAs("Справочники не создают новых связей").hasSize(1)
+        assertThat(activeRows.single().syncStatus).isEqualTo(InitiativeMetaAiObjectSyncStatus.SYNCED)
+        assertThat(activeRelationCountByGuid()).isEqualTo(1)
+    }
+
+    /**
+     * Проверяет историю каждой операции по новым ID событий, а не по общему
+     * количеству событий или времени создания. Проверяем одну запись на инициативу
+     * за обработку сообщения, которое изменило отображаемые данные.
+     * Тест выполняется без параллельной обработки посторонних событий в этой БД.
+     */
+    private fun assertNewMetaSyncEvent(step: String, action: () -> Unit) {
+        val existingEventIds = allMetaSyncEvents().map { it.id }.toSet()
+
+        action()
+
+        val newEvents = allMetaSyncEvents().filter { it.id !in existingEventIds }
+        assertThat(newEvents)
+            .describedAs("$step: ожидается одно новое событие META_SYNC по затронутой инициативе")
+            .hasSize(1)
+
+        newEvents.forEach { event ->
+            assertThat(event.initiativeId).describedAs("$step: инициатива события").isEqualTo(initiativeId)
+            assertThat(event.eventType).isEqualTo(InitiativeAiObjectEventType.META_SYNC.name)
+            assertThat(event.changedObjectsCount).describedAs("$step: количество изменённых объектов").isGreaterThan(0)
+        }
+    }
+
+    /** Проверяет итоговую историю тестовой инициативы. */
+    private fun assertMetaSyncHistory() {
+        val events = historyEvents()
+        assertThat(events).describedAs("История автоматической синхронизации должна быть создана").isNotEmpty()
+        events.forEach { event ->
+            assertThat(event.initiativeId).isEqualTo(initiativeId)
+            assertThat(event.eventType).isEqualTo(InitiativeAiObjectEventType.META_SYNC.name)
+            assertThat(event.changedObjectsCount).isGreaterThan(0)
+        }
+    }
+
+    /**
+     * Повторно читает итоговое состояние PostgreSQL по тестовым идентификаторам.
+     */
+    private fun assertFinalDatabaseState() {
+        val snapshotCount = jdbcTemplate.queryForObject(
+            "select count(*) from meta_ai_agent_state where meta_agent_guid = ?::uuid",
+            Long::class.java,
+            META_AGENT_GUID.toString(),
+        )
+
+        assertThat(snapshotCount).describedAs("Один snapshot AI").isEqualTo(1)
+
+        val controlObjectCount = jdbcTemplate.queryForObject(
+            "select count(*) from meta_control_object_state where guid = ?::uuid",
+            Long::class.java,
+            CONTROL_OBJECT_GUID.toString(),
+        )
+
+        assertThat(controlObjectCount).describedAs("Один snapshot EDAS").isEqualTo(1)
+
+        val nsiCount = jdbcTemplate.queryForObject(
+            """
+            select count(*) from meta_nsi_value
+            where (directory, value) in ((?, ?), (?, ?), (?, ?))
+            """.trimIndent(),
+            Long::class.java,
+            NSI_AGENT_STATUS_DIRECTORY, AGENT_STATUS_GUID.toString(),
+            NSI_CRITICALITY_DIRECTORY, CRITICALITY_GUID.toString(),
+            NSI_CONTROL_OBJECT_STATUS_DIRECTORY, CONTROL_OBJECT_STATUS_GUID.toString(),
+        )
+
+        assertThat(nsiCount).describedAs("Три тестовые записи НСИ").isEqualTo(3)
+
+        val activeRows = findObjectRows().filter { it.isActive }
+
+        assertThat(activeRows).describedAs("Одна действующая связь агента с инициативой").hasSize(1)
+
+        val relation = activeRows.single()
+
+        assertThat(relation.id).describedAs("ID исходной ручной записи сохраняется").isEqualTo(manualObjectId)
+        assertThat(relation.source).isEqualTo(InitiativeMetaAiObjectSource.MANUAL)
+        assertThat(relation.syncStatus).isEqualTo(InitiativeMetaAiObjectSyncStatus.SYNCED)
+        assertThat(relation.manualCiSolution).isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(relation.ciSolution).isEqualTo(MANUAL_CI_SOLUTION)
+
+        assertThat(activeRelationCountByGuid()).describedAs("Дублей действующих связей нет").isEqualTo(1)
+
+        assertThat(historyEvents()).describedAs("История автоматической синхронизации сохранена").isNotEmpty()
+    }
+
+    /**
+     * Проверяет, что snapshots META, EDAS и НСИ отсутствуют перед сценарием.
+     */
+    private fun assertSnapshotsAbsent() {
+        val present = transactionTemplate.execute {
+            metaAiAgentStateRepository.findById(META_AGENT_GUID).isPresent ||
+                    metaControlObjectStateRepository.findById(CONTROL_OBJECT_GUID).isPresent ||
+                    metaNsiValueRepository.findAll().any { stored ->
+                        (stored.id.directory == NSI_AGENT_STATUS_DIRECTORY && stored.id.value == AGENT_STATUS_GUID.toString()) ||
+                            (stored.id.directory == NSI_CRITICALITY_DIRECTORY && stored.id.value == CRITICALITY_GUID.toString()) ||
+                            (stored.id.directory == NSI_CONTROL_OBJECT_STATUS_DIRECTORY && stored.id.value == CONTROL_OBJECT_STATUS_GUID.toString())
+                    }
+        }
+
+        assertThat(requireNotNull(present)).describedAs("Тестовые snapshots META отсутствуют перед сценарием").isFalse()
+    }
+
+    /**
+     * Возвращает все строки связей тестовой инициативы, включая деактивированные.
+     *
+     * Читается через SQL: после открепления автоматической связи
+     * её `meta_agent_guid` и `ci_solution` обнуляются, поэтому
+     * репозиторные выборки по КЭ такую строку уже не вернут.
+     */
+    private fun findObjectRows(): List<ObjectRow> = jdbcTemplate.query(
+        """
+        select id, source, sync_status, meta_agent_guid, crossgoal,
+               manual_ci_solution, ci_solution, name, is_agent, gigausage,
+               is_active, last_sync_at
+        from initiative_meta_ai_object
+        where initiative_id = ?
+        order by id
+        """.trimIndent(),
+        RowMapper { resultSet, _ ->
+            ObjectRow(
+                id = resultSet.getLong("id"),
+                source = InitiativeMetaAiObjectSource.valueOf(resultSet.getString("source")),
+                syncStatus = InitiativeMetaAiObjectSyncStatus.valueOf(resultSet.getString("sync_status")),
+                metaAgentGuid = resultSet.getString("meta_agent_guid")?.let(UUID::fromString),
+                crossgoal = resultSet.getString("crossgoal"),
+                manualCiSolution = resultSet.getString("manual_ci_solution"),
+                ciSolution = resultSet.getString("ci_solution"),
+                name = resultSet.getString("name"),
+                isAgent = resultSet.getObject("is_agent") as Boolean?,
+                gigausage = resultSet.getString("gigausage"),
+                isActive = resultSet.getBoolean("is_active"),
+                lastSyncAt = resultSet.getObject("last_sync_at", OffsetDateTime::class.java),
+            )
+        },
+        initiativeId,
+    )
+
+    /**
+     * Возвращает количество действующих связей тестового GUID агента.
+     */
+    private fun activeRelationCountByGuid(): Int {
+        val count = jdbcTemplate.queryForObject(
+            """
+            select count(*)
+            from initiative_meta_ai_object
+            where meta_agent_guid = ?::uuid and is_active = true
+            """.trimIndent(),
+            Long::class.java,
+            META_AGENT_GUID.toString(),
+        )
+
+        return requireNotNull(count).toInt()
+    }
+
+    /**
+     * Возвращает количество событий META_SYNC тестовой инициативы.
+     */
+    private fun metaSyncEventCount(): Long = requireNotNull(
+        jdbcTemplate.queryForObject(
+            """
+            select count(*)
+            from initiative_ai_object_history
+            where ai_agent_id = ? and event_type = ?
+            """.trimIndent(),
+            Long::class.java,
+            initiativeId,
+            InitiativeAiObjectEventType.META_SYNC.name,
+        )
+    )
+
+    /** Возвращает события META_SYNC всех инициатив для проверки области изменений. */
+    private fun allMetaSyncEvents(): List<HistoryEventRow> = jdbcTemplate.query(
+        """
+        select id, ai_agent_id, event_type, changed_objects_count, created_at
+        from initiative_ai_object_history
+        where event_type = ?
+        order by id
+        """.trimIndent(),
+        RowMapper { resultSet, _ ->
+            HistoryEventRow(
+                id = resultSet.getLong("id"),
+                initiativeId = resultSet.getLong("ai_agent_id"),
+                eventType = resultSet.getString("event_type"),
+                changedObjectsCount = resultSet.getInt("changed_objects_count"),
+                createdAt = resultSet.getTimestamp("created_at")?.toLocalDateTime(),
+            )
+        },
+        InitiativeAiObjectEventType.META_SYNC.name,
+    )
+
+    /** Возвращает события автоматической синхронизации тестовой инициативы. */
+    private fun historyEvents(): List<HistoryEventRow> =
+        allMetaSyncEvents().filter { it.initiativeId == initiativeId }
+
+    /**
+     * Разрешает человекочитаемое значение справочника
+     * по сохранённым идентификаторам.
+     */
+    private fun resolveNsiName(directory: String, value: String): String? = jdbcTemplate.queryForObject(
+        """
+        select name
+        from meta_nsi_value
+        where directory = ? and value = ? and is_active = true
+        """.trimIndent(),
+        String::class.java,
+        directory,
+        value,
+    )
+
+    /**
+     * Читает JSON-сообщение из classpath тестовых ресурсов.
+     */
+    private fun readJson(path: String): ObjectNode = ClassPathResource(path).inputStream.use { inputStream ->
+        val node = mapper.readTree(inputStream)
+        require(node is ObjectNode) { "Ожидается JSON-объект: $path" }
+        node
+    }
+
+    /**
+     * Удаляет только данные этого теста.
+     */
+    private fun cleanupTestData() {
+        executeSqlScript(CLEAR_META_DATA_SQL)
+    }
+
+    private data class NsiExpectation(val directory: String, val value: String, val name: String)
+
+    private data class ObjectRow(
+        val id: Long,
+        val source: InitiativeMetaAiObjectSource,
+        val syncStatus: InitiativeMetaAiObjectSyncStatus,
+        val metaAgentGuid: UUID?,
+        val crossgoal: String?,
+        val manualCiSolution: String?,
+        val ciSolution: String?,
+        val name: String?,
+        val isAgent: Boolean?,
+        val gigausage: String?,
+        val isActive: Boolean,
+        val lastSyncAt: OffsetDateTime?,
+    )
+
+    private data class HistoryEventRow(
+        val id: Long,
+        val initiativeId: Long,
+        val eventType: String,
+        val changedObjectsCount: Int,
+        val createdAt: LocalDateTime?,
+    )
+
+    private companion object {
+        const val CLEAR_META_DATA_SQL = "integration/sql/clearMetaIntegrationData.sql"
+        const val JSON_PATH = "integration/json/meta"
+
+        const val AI_AGENT_JSON = "$JSON_PATH/ai-agent.json"
+        const val EDAS_CONTROL_OBJECT_JSON = "$JSON_PATH/edas-control-object.json"
+        const val NSI_AGENT_STATUS_JSON = "$JSON_PATH/nsi-ai-agent-status.json"
+        const val NSI_CRITICALITY_JSON = "$JSON_PATH/nsi-criticality.json"
+        const val NSI_CONTROL_OBJECT_STATUS_JSON = "$JSON_PATH/nsi-control-object-status.json"
+
+        const val CROSSGOAL_KEY = "CROSSGOAL-12345"
+        const val CROSSGOAL_JIRA_ID = "12345"
+        const val CROSSGOAL_PROJECT = "crossgoal"
+        const val JIRA_INITIATIVE_TYPE = "initiative"
+        const val SIGMA_JIRA_URL_PREFIX = "https://atlassianstack.sigma.sbrf.ru/jirasilver/browse/"
+
+        const val MANUAL_CI_SOLUTION = "CI00000001"
+        const val MANUAL_INITIATIVE_NAME = "Инициатива ручного ведения"
+
+        const val AGENT_NUMBER = "AG-00000001"
+        const val AGENT_NAME = "Тестовый ИИ-агент META"
+        const val AGENT_DESCRIPTION = "Проверка автоматической синхронизации"
+        const val GIGAUSAGE_ID = "GIGAUSAGE-001"
+        const val AGENT_MATURITY = 500
+
+        const val EDAS_KAFKA_ID = 1001L
+        const val EDAS_CODE = "TEST-MODULE-001"
+        const val EDAS_SHORT_NAME = "Тестовый модуль EDAS"
+        const val EDAS_FULL_NAME = "Тестовый объект управления EDAS"
+        const val EDAS_RELEASE_NAME = "release-1"
+        const val EDAS_RELEASE_URL = "https://example.org/release-1"
+
+        const val NSI_AGENT_STATUS_DIRECTORY = "ai_agent_status"
+        const val NSI_CRITICALITY_DIRECTORY = "as_criticality_type"
+        const val NSI_CONTROL_OBJECT_STATUS_DIRECTORY = "as_status_type"
+        const val AGENT_STATUS_NAME = "Проектирование"
+        const val CRITICALITY_NAME = "Mission Critical"
+        const val CONTROL_OBJECT_STATUS_NAME = "Промышленная эксплуатация"
+
+        val META_AGENT_GUID = java.util.UUID.fromString("550e8400-e29b-41d4-a716-446655440001")
+        val CONTROL_OBJECT_GUID = java.util.UUID.fromString("550e8400-e29b-41d4-a716-446655440000")
+        val AGENT_STATUS_GUID = java.util.UUID.fromString("550e8400-e29b-41d4-a716-446655440002")
+        val CRITICALITY_GUID = java.util.UUID.fromString("550e8400-e29b-41d4-a716-446655440003")
+        val CONTROL_OBJECT_STATUS_GUID = java.util.UUID.fromString("550e8400-e29b-41d4-a716-446655440004")
+
+        /** Версия date_last_change / ct_modify из JSON-сообщений, приведённая к UTC. */
+        val SNAPSHOT_VERSION: OffsetDateTime =
+            OffsetDateTime.of(2026, 12, 4, 9, 0, 0, 0, ZoneOffset.UTC)
+
+        val EDAS_PILOT_DATE: OffsetDateTime =
+            OffsetDateTime.of(2026, 10, 1, 10, 0, 0, 0, ZoneOffset.UTC)
+
+        val EDAS_PRODUCTION_DATE: OffsetDateTime =
+            OffsetDateTime.of(2026, 11, 1, 10, 0, 0, 0, ZoneOffset.UTC)
+
+        val EDAS_CREATE_DATE: OffsetDateTime =
+            OffsetDateTime.of(2026, 9, 1, 10, 0, 0, 0, ZoneOffset.UTC)
+    }
 }
-```
 
-### Файл edas-control-object.json
+/*
+ * Очистка данных Happy Path META. Выполнять только в тестовой PostgreSQL.
+ * Удаляем записи выделенной тестовой инициативы и snapshots с тестовыми GUID.
+ * Общие справочники и записи других инициатив с таким же КЭ не удаляем.
+ */
 
-```json
-{
-  "guid": "550e8400-e29b-41d4-a716-446655440000",
-  "kafka_id": 1001,
-  "code": "TEST-MODULE-001",
-  "service_desk_id": "CI00000001",
-  "short_name": "Тестовый модуль EDAS",
-  "full_name": "Тестовый объект управления EDAS",
-  "status": "550e8400-e29b-41d4-a716-446655440004",
-  "ai_technologies": true,
-  "released_in_pilot_operation_date": "2026-10-01T10:00:00Z",
-  "released_in_production_operation_date": "2026-11-01T10:00:00Z",
-  "release_name_production": "release-1",
-  "release_url_production": "https://example.org/release-1",
-  "date_create": "2026-09-01T10:00:00Z",
-  "date_last_change": "2026-12-04T09:00:00Z"
-}
-```
+-- История и связи удаляются до инициативы и snapshots.
+delete from initiative_ai_object_history
+where ai_agent_id in (
+    select id
+    from ai_agent
+    where agent_id = 'CROSSGOAL-12345'
+      and agent_jira_url = 'CROSSGOAL-12345'
+      and agent_name = 'Инициатива ручного ведения'
+);
 
-### Файл nsi-ai-agent-status.json
+delete from initiative_meta_ai_object
+where initiative_id in (
+    select id
+    from ai_agent
+    where agent_id = 'CROSSGOAL-12345'
+      and agent_jira_url = 'CROSSGOAL-12345'
+      and agent_name = 'Инициатива ручного ведения'
+);
 
-```json
-{
-  "directory": "ai_agent_status",
-  "ck_id": "550e8400-e29b-41d4-a716-446655440002",
-  "ck_code": "DESIGN",
-  "cv_name": "Проектирование",
-  "cl_active": true,
-  "cl_deleted": false,
-  "ct_modify": "2026-12-04T09:00:00Z"
-}
-```
+delete from jira_issue
+where agent_id in (
+    select id
+    from ai_agent
+    where agent_id = 'CROSSGOAL-12345'
+      and agent_jira_url = 'CROSSGOAL-12345'
+      and agent_name = 'Инициатива ручного ведения'
+);
 
-### Файл nsi-criticality.json
+delete from ai_agent
+where agent_id = 'CROSSGOAL-12345'
+  and agent_jira_url = 'CROSSGOAL-12345'
+  and agent_name = 'Инициатива ручного ведения';
 
-```json
-{
-  "directory": "as_criticality_type",
-  "ck_id": "550e8400-e29b-41d4-a716-446655440003",
-  "ck_code": "MISSION_CRITICAL",
-  "cv_name": "Mission Critical",
-  "cl_active": true,
-  "cl_deleted": false,
-  "ct_modify": "2026-12-04T09:00:00Z"
-}
-```
+delete from meta_ai_agent_state
+where meta_agent_guid = '550e8400-e29b-41d4-a716-446655440001'::uuid;
 
-### Файл nsi-control-object-status.json
+delete from meta_control_object_state
+where guid = '550e8400-e29b-41d4-a716-446655440000'::uuid;
 
-```json
-{
-  "directory": "as_status_type",
-  "ck_id": "550e8400-e29b-41d4-a716-446655440004",
-  "ck_code": "EXPLOIT",
-  "cv_name": "Промышленная эксплуатация",
-  "cl_active": true,
-  "cl_deleted": false,
-  "ct_modify": "2026-12-04T09:00:00Z"
-}
-```
-
-Обрати внимание: AI.ci является номером агента META, а не КЭ. КЭ получается исключительно из EDAS.service_desk_id.
-
-Связь AI и EDAS определяется по module_control_object_id = guid.
-
-Связь со справочниками определяется по directory и ck_id, а не ck_code.
-
-## 7. Основной сценарий Happy Path
-
-Реализуй один последовательный тест, проверяющий полный жизненный цикл первичного сопоставления агента.
-
-### Шаг 1. Получение сообщения AI Agent
-
-Передай сообщение ai-agent.json в приложение.
-
-Проверь:
-
-- HTTP 200, если используется MockMvc.
-- В meta_ai_agent_state появилась ровно одна запись с тестовым GUID.
-- Все переданные атрибуты корректно сохранены.
-- Сохранена версия source_changed_at.
-- Сохранён полный raw_payload.
-- В initiative_meta_ai_object появилась действующая автоматическая связь с агентом.
-- Статус автоматической связи равен PARTIAL.
-- КЭ автоматической записи отсутствует, поскольку EDAS ещё не получен.
-- Исходная ручная запись не удалена и не привязана к агенту преждевременно.
-- В инициативе существуют две действующие строки: ручная и автоматическая.
-
-Нельзя сопоставлять ручную запись с агентом только по CROSSGOAL.
-
-### Шаг 2. Получение сообщения EDAS
-
-Передай edas-control-object.json.
-
-Проверь:
-
-- Объект управления сохранён в meta_control_object_state.
-- Сохранены GUID, версия, КЭ, статус, даты эксплуатации и сведения о релизах.
-- Сохранён raw_payload.
-- Выполнено автоматическое сопоставление агента с ранее созданной ручной записью.
-- ID первоначальной ручной записи сохранился.
-- source остался MANUAL.
-- meta_agent_guid содержит GUID агента META.
-- ci_solution равен EDAS.service_desk_id.
-- manual_ci_solution содержит первоначальный ручной КЭ.
-- sync_status = SYNCED.
-- last_sync_at заполнен.
-- name, is_agent, gigausage соответствуют данным META.
-- Автоматическая PARTIAL-запись больше не является действующей.
-- У инициативы осталась ровно одна действующая запись.
-- Отсутствуют дубли действующих связей по GUID.
-
-### Шаг 3. Получение сообщений META НСИ
-
-Последовательно передай три JSON-сообщения справочников.
-
-Проверь:
-
-- В meta_nsi_value сохранены три ожидаемые записи.
-- directory соответствует каждому справочнику.
-- value соответствует ck_id.
-- name соответствует cv_name.
-- source_changed_at соответствует ct_modify.
-- is_active = true.
-- Статусы и критичность агента и EDAS разрешаются в соответствующие человекочитаемые значения по сохранённым идентификаторам.
-- Действующая связь агента осталась в статусе SYNCED.
-- Дополнительные связи и дубли не появились.
-
-Не используй ещё не реализованные пользовательские GET-методы для проверки справочников. Проверяй сохранённые данные через существующие Repository либо SQL.
-
-### Шаг 4. Проверка истории
-
-Проверь таблицу initiative_ai_object_history.
-
-Необходимо убедиться, что:
-
-- История относится к тестовой инициативе.
-- Созданы события META_SYNC для фактических изменений.
-- changed_objects_count больше нуля.
-- События не создаются для других инициатив.
-- История сохранена вместе с прикладными изменениями.
-
-Проверяй историю относительно исходного состояния. Не задавай произвольное ожидаемое количество событий без сверки с актуальной документацией и бизнес-правилами.
-
-### Шаг 5. Проверка итогового состояния БД
-
-Выполни повторное чтение данных из PostgreSQL и убедись, что конечное состояние содержит:
-
-- один snapshot AI;
-- один snapshot EDAS;
-- три тестовые записи НСИ;
-- одну действующую связь агента с инициативой;
-- сохранённый ID исходной ручной записи;
-- статус SYNCED;
-- историю автоматической синхронизации.
-
-Проверяй количество записей в рамках тестовых идентификаторов, а не всей БД.
-
-Не ограничивай assertions проверкой HTTP-ответов. Основная цель теста — доказать корректность сохранённого состояния PostgreSQL.
-
-## 8. Очистка тестовых данных
-
-Создай отдельный SQL-скрипт:
-
-`src/test/resources/integration/sql/clearMetaIntegrationData.sql`
-
-Используй существующий метод executeSqlScript из AbstractJUnitIntegrationTest.
-
-Очистка должна учитывать:
-
-- initiative_ai_object_history;
-- initiative_meta_ai_object;
-- meta_ai_agent_state;
-- meta_control_object_state;
-- meta_nsi_value;
-- созданные тестовые инициативы;
-- связанные тестовые Jira-записи.
-
-Учитывай внешние ключи и правильную последовательность удаления.
-
-По возможности удаляй только тестовые данные по выделенным идентификаторам.
-
-Не удаляй общие справочники, используемые остальными интеграционными тестами.
-
-Не изменяй существующие clearTables.sql и clearJiraFr2Data.sql без необходимости.
-
-Тест должен быть повторяемым и не зависеть от порядка запуска других тестов.
-
-## 9. Требования к качеству кода
-
-- Добавить KDoc на русском языке к тестовому классу и вспомогательным методам.
-- Использовать читаемые имена переменных без лишних сокращений.
-- Разделить подготовку данных, выполнение сценария и проверку результата.
-- Не дублировать существующие вспомогательные методы.
-- Не использовать Thread.sleep для ожидания сохранения данных.
-- Не подменять проверяемую бизнес-логику моками.
-- Не ослаблять assertions для искусственного прохождения теста.
-
-## 10. Ограничения задачи
-
-На данном этапе НЕ реализовывать:
-
-- новые пользовательские REST API;
-- первоначальное наполнение Kafka;
-- управление offset;
-- retry;
-- обработку ошибок Kafka;
-- изменения prm-integr;
-- дополнительные бизнес-сценарии;
-- новые Liquibase-миграции.
-
-Не исправляй production-код самостоятельно, если тест обнаружит несоответствие документации.
-
-Если возникнет ошибка, сначала определи, связана ли она с некорректной подготовкой тестовых данных, тестовой конфигурацией или реальным дефектом приложения.
-
-Реальные дефекты зафиксируй в итоговом отчёте с указанием класса, метода, причины и ожидаемого поведения.
-
-## 11. Запуск и результат
-
-После реализации запусти созданный интеграционный тест через существующую Maven-конфигурацию проекта.
-
-В итоговом отчёте предоставь:
-
-1. Полный список созданных и изменённых файлов.
-2. Полный код интеграционного теста.
-3. SQL-скрипт очистки.
-4. JSON-файлы тестовых сообщений.
-5. Перечень проверяемых бизнес-требований.
-6. Команду запуска теста.
-7. Фактический результат выполнения.
-8. Обнаруженные ошибки и их причины.
-9. Перечень требований, которые данный тест не покрывает.
-
-Не объявляй тест успешно пройденным, если он фактически не запускался.
+delete from meta_nsi_value
+where (directory, value) in (
+    ('ai_agent_status', '550e8400-e29b-41d4-a716-446655440002'),
+    ('as_criticality_type', '550e8400-e29b-41d4-a716-446655440003'),
+    ('as_status_type', '550e8400-e29b-41d4-a716-446655440004')
+);
 
 {
   "guid": "550e8400-e29b-41d4-a716-446655440100",
