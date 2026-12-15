@@ -1,5 +1,13 @@
 ```java
-
+import ru.sber.prm.entity.InitiativeMetaAiObjectEntity
+import ru.sber.prm.entity.meta.MetaAiAgentStateEntity
+import ru.sber.prm.entity.meta.MetaControlObjectStateEntity
+import ru.sber.prm.entity.meta.MetaNsiValueId
+import ru.sber.prm.repository.meta.MetaAiAgentStateRepository
+import ru.sber.prm.repository.meta.MetaControlObjectStateRepository
+import ru.sber.prm.repository.meta.MetaNsiValueRepository
+import java.time.Instant
+import java.util.UUID
 /**
  * Возвращает действующие связи для указанного набора инициатив.
  *
