@@ -1,4 +1,37 @@
 ```java
+
+private fun prepareInitiative() {
+    val analysisStatus = requireNotNull(
+        statusRepository.findAll()
+            .firstOrNull { it.code == ANALYSIS_STATUS_CODE }
+    ) {
+        "В справочнике отсутствует статус $ANALYSIS_STATUS_CODE"
+    }
+
+    val initiative = aiAgentRepository.saveAndFlush(
+        AIAgentEntity(
+            agentId = CROSSGOAL_KEY,
+            agentName = MANUAL_INITIATIVE_NAME,
+            agentJiraUrl = CROSSGOAL_KEY,
+            agentStatus = analysisStatus,
+        ).apply {
+            disabled = false
+            created = LocalDateTime.now()
+        }
+    )
+
+    initiativeId = initiative.id
+
+
+
+    private const val ANALYSIS_STATUS_CODE = "analysis"
+
+
+
+
+
+
+
 package ru.sber.prm.service.metaaiobjects
 
 import MetaAiObjectsHistoryService
