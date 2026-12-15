@@ -1,5 +1,14 @@
 ```java
 
+SELECT id,
+       initiative_id,
+       ci_solution,
+       source,
+       meta_agent_guid
+FROM initiative_meta_ai_object
+WHERE source IN ('MANUAL', 'FILE_IMPORT')
+  AND meta_agent_guid IS NOT NULL;
+
 {
   "guid": "550e8400-e29b-41d4-a716-446655440100",
   "kafka_id": 9001,
