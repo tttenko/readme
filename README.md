@@ -1,13 +1,71 @@
 ```java
 
-SELECT id,
-       initiative_id,
-       ci_solution,
-       source,
-       meta_agent_guid
-FROM initiative_meta_ai_object
-WHERE source IN ('MANUAL', 'FILE_IMPORT')
-  AND meta_agent_guid IS NOT NULL;
+
+<changeSet id="extend-initiative-meta-ai-object-matching" author="KoptenkoMV">
+
+    <preConditions onFail="HALT" onError="HALT">
+        <sqlCheck expectedResult="0">
+            SELECT COUNT(*)
+            FROM initiative_meta_ai_object
+            WHERE source IN ('MANUAL', 'FILE_IMPORT')
+              AND meta_agent_guid IS NOT NULL
+        </sqlCheck>
+    </preConditions>
+
+    <comment>
+        Поддержка ручного ведения КЭ без CROSSGOAL,
+        сохранение исходного локального КЭ и обеспечение
+        уникальности действующей связи ИИ-агента META.
+    </comment>
+
+    <!-- Разрешаем создание локального КЭ без CROSSGOAL. -->
+    <dropNotNullConstraint
+            tableName="initiative_meta_ai_object"
+            columnName="crossgoal"
+            columnDataType="VARCHAR(255)"/>
+
+    <!-- Сохраняем исходный КЭ локальной записи. -->
+    <addColumn tableName="initiative_meta_ai_object">
+        <column name="manual_ci_solution"
+                type="VARCHAR"
+                remarks="Исходный КЭ записи ручного или файлового происхождения"/>
+    </addColumn>
+
+    <!-- Заполняем исходный КЭ для существующих локальных записей. -->
+    <sql dbms="postgresql">
+        UPDATE initiative_meta_ai_object
+        SET manual_ci_solution = ci_solution
+        WHERE source IN ('MANUAL', 'FILE_IMPORT')
+          AND meta_agent_guid IS NULL;
+    </sql>
+
+    <!-- Один GUID META может иметь только одну действующую связь. -->
+    <sql dbms="postgresql">
+        CREATE UNIQUE INDEX uq_initiative_meta_active_guid
+            ON initiative_meta_ai_object (meta_agent_guid)
+            WHERE is_active = true
+              AND meta_agent_guid IS NOT NULL;
+    </sql>
+
+    <rollback>
+
+        <dropIndex
+                tableName="initiative_meta_ai_object"
+                indexName="uq_initiative_meta_active_guid"/>
+
+        <dropColumn
+                tableName="initiative_meta_ai_object"
+                columnName="manual_ci_solution"/>
+
+        <addNotNullConstraint
+                tableName="initiative_meta_ai_object"
+                columnName="crossgoal"
+                columnDataType="VARCHAR(255)"/>
+
+    </rollback>
+
+</changeSet>
+
 
 {
   "guid": "550e8400-e29b-41d4-a716-446655440100",
