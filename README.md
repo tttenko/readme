@@ -1,91 +1,59 @@
 ```java
 
-/**
- * Формирует снимок состояния тестовых данных в PostgreSQL.
- *
- * Используется для проверки идемпотентности обработки сообщений,
- * игнорирования устаревших версий и отсутствия изменений
- * при ошибках валидации.
- *
- * Сравниваются все поля записей, включая raw_payload,
- * технические даты и неактивные связи.
+/*
+ * Очистка данных интеграционных сценариев META. Выполнять только в тестовой PostgreSQL.
+ * Удаляем записи двух тестовых инициатив и snapshots с тестовыми GUID.
+ * Общие справочники и записи других инициатив с таким же КЭ не удаляем.
  */
-private fun databaseState(): Map<String, List<String>> {
-    return linkedMapOf(
-        "AI" to querySnapshot(
-            """
-            SELECT to_jsonb(a)::text
-            FROM meta_ai_agent_state a
-            WHERE meta_agent_guid IN (?, ?)
-            ORDER BY meta_agent_guid
-            """.trimIndent(),
-            META_AGENT_GUID,
-            SECOND_AGENT_GUID,
-        ),
 
-        "EDAS" to querySnapshot(
-            """
-            SELECT to_jsonb(e)::text
-            FROM meta_control_object_state e
-            WHERE guid = ?
-            """.trimIndent(),
-            CONTROL_OBJECT_GUID,
-        ),
+-- История и связи удаляются до инициативы и snapshots.
+delete from initiative_ai_object_history
+where ai_agent_id in (
+    select id
+    from ai_agent
+    where agent_id in ('CROSSGOAL-12345', 'CROSSGOAL-9234567')
+      and agent_jira_url = agent_id
+      and agent_name = 'Инициатива ручного ведения'
+);
 
-        "NSI" to querySnapshot(
-            """
-            SELECT to_jsonb(n)::text
-            FROM meta_nsi_value n
-            WHERE value IN (?, ?, ?)
-            ORDER BY directory, value
-            """.trimIndent(),
-            AGENT_STATUS_GUID.toString(),
-            CRITICALITY_GUID.toString(),
-            CONTROL_OBJECT_STATUS_GUID.toString(),
-        ),
+delete from initiative_meta_ai_object
+where initiative_id in (
+    select id
+    from ai_agent
+    where agent_id in ('CROSSGOAL-12345', 'CROSSGOAL-9234567')
+      and agent_jira_url = agent_id
+      and agent_name = 'Инициатива ручного ведения'
+);
 
-        "Связи" to querySnapshot(
-            """
-            SELECT to_jsonb(r)::text
-            FROM initiative_meta_ai_object r
-            WHERE initiative_id IN (
-                SELECT id
-                FROM ai_agent
-                WHERE agent_id IN (?, ?, ?)
-            )
-            OR meta_agent_guid IN (?, ?)
-            ORDER BY id
-            """.trimIndent(),
-            CROSSGOAL_KEY,
-            SECOND_KEY,
-            UNKNOWN_KEY,
-            META_AGENT_GUID,
-            SECOND_AGENT_GUID,
-        ),
+delete from jira_issue
+where agent_id in (
+    select id
+    from ai_agent
+    where agent_id in ('CROSSGOAL-12345', 'CROSSGOAL-9234567')
+      and agent_jira_url = agent_id
+      and agent_name = 'Инициатива ручного ведения'
+);
 
-        "История" to testMetaSyncEvents().map { it.toString() },
-    )
-}
+delete from ai_agent
+where agent_id in ('CROSSGOAL-12345', 'CROSSGOAL-9234567')
+  and agent_jira_url = agent_id
+  and agent_name = 'Инициатива ручного ведения';
 
-/**
- * Выполняет SQL-запрос и возвращает каждую найденную
- * запись в виде JSON-строки.
- *
- * @param sql SQL-запрос для получения снимка данных
- * @param parameters параметры SQL-запроса
- * @return список сериализованных записей
- */
-private fun querySnapshot(
-    sql: String,
-    vararg parameters: Any,
-): List<String> {
-    return jdbcTemplate.query(
-        sql,
-        RowMapper<String> { resultSet, _ ->
-            requireNotNull(resultSet.getString(1))
-        },
-        *parameters,
-    )
-}
+delete from meta_ai_agent_state
+where meta_agent_guid in (
+    '550e8400-e29b-41d4-a716-446655440001'::uuid,
+    '550e8400-e29b-41d4-a716-446655440005'::uuid
+);
+
+delete from meta_control_object_state
+where guid = '550e8400-e29b-41d4-a716-446655440000'::uuid;
+
+delete from meta_nsi_value
+where (directory, value) in (
+    ('ai_agent_status', '550e8400-e29b-41d4-a716-446655440002'),
+    ('as_criticality_type', '550e8400-e29b-41d4-a716-446655440003'),
+    ('as_status_type', '550e8400-e29b-41d4-a716-446655440004')
+);
+
 
 ```
