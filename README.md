@@ -1,1580 +1,1033 @@
 ```java
 
-private fun prepareInitiative() {
-    val analysisStatus = requireNotNull(
-        statusRepository.findAll()
-            .firstOrNull { it.code == ANALYSIS_STATUS_CODE }
-    ) {
-        "В справочнике отсутствует статус $ANALYSIS_STATUS_CODE"
-    }
+package ru.sber.prm.integration.meta
 
-    val initiative = aiAgentRepository.saveAndFlush(
-        AIAgentEntity(
-            agentId = CROSSGOAL_KEY,
-            agentName = MANUAL_INITIATIVE_NAME,
-            agentJiraUrl = CROSSGOAL_KEY,
-            agentStatus = analysisStatus,
-        ).apply {
-            disabled = false
-            created = LocalDateTime.now()
-        }
-    )
-
-    initiativeId = initiative.id
-
-
-
-    private const val ANALYSIS_STATUS_CODE = "analysis"
-
-
-
-
-
-
-
-package ru.sber.prm.service.metaaiobjects
-
-import MetaAiObjectsHistoryService
-import MetaAiObjectsHistoryService.VisibleData
-import io.mockk.every
-import io.mockk.impl.annotations.MockK
-import io.mockk.junit5.MockKExtension
-import io.mockk.just
-import io.mockk.runs
-import io.mockk.slot
-import io.mockk.verify
-import io.mockk.verifyOrder
 import org.assertj.core.api.Assertions.assertThat
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.parallel.Execution
+import org.junit.jupiter.api.parallel.ExecutionMode
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.assertThrows
-import org.junit.jupiter.api.extension.ExtendWith
-import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.Arguments
-import org.junit.jupiter.params.provider.CsvSource
-import org.junit.jupiter.params.provider.MethodSource
-import org.springframework.data.domain.PageImpl
-import org.springframework.data.domain.PageRequest
-import org.springframework.data.domain.Pageable
-import org.springframework.data.domain.Sort
-import org.springframework.http.HttpStatus
-import ru.sber.prm.dto.auth.UserAccountDto
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.core.io.ClassPathResource
+import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.jdbc.core.RowMapper
+import org.springframework.test.annotation.DirtiesContext
+import org.springframework.test.context.ActiveProfiles
+import org.springframework.transaction.support.TransactionTemplate
 import ru.sber.prm.entity.AIAgentEntity
-import ru.sber.prm.entity.InitiativeAiObjectHistoryEntity
 import ru.sber.prm.entity.InitiativeMetaAiObjectEntity
+import ru.sber.prm.entity.JiraIssueEntity
 import ru.sber.prm.entity.enums.InitiativeAiObjectEventType
 import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSource
 import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSyncStatus
-import ru.sber.prm.entity.meta.MetaAiAgentStateEntity
-import ru.sber.prm.entity.meta.MetaControlObjectStateEntity
-import ru.sber.prm.entity.meta.MetaNsiValueEntity
-import ru.sber.prm.entity.meta.MetaNsiValueId
 import ru.sber.prm.exception.AiBadRequestException
-import ru.sber.prm.exception.AiNotFoundException
-import ru.sber.prm.messageprovider.MessageProvider
+import ru.sber.prm.integration.AbstractJUnitIntegrationTest
 import ru.sber.prm.repository.AIAgentRepository
-import ru.sber.prm.repository.InitiativeAiObjectHistoryRepository
 import ru.sber.prm.repository.InitiativeMetaAiObjectRepository
+import ru.sber.prm.repository.JiraIssueRepository
+import ru.sber.prm.repository.StatusRepository
 import ru.sber.prm.repository.meta.MetaAiAgentStateRepository
 import ru.sber.prm.repository.meta.MetaControlObjectStateRepository
 import ru.sber.prm.repository.meta.MetaNsiValueRepository
-import ru.sber.prm.service.auth.UserAccountService
-import ru.sber.prm.utils.Metadata.ErrorMessages.INITIATIVE_NOT_FOUND
-import ru.sber.prm.utils.Metadata.ErrorMessages.IncorrectInputValue
-import tools.jackson.databind.JsonNode
-import tools.jackson.module.kotlin.jacksonObjectMapper
+import ru.sber.prm.service.meta.MetaAiAgentService
+import ru.sber.prm.service.meta.MetaControlObjectService
+import ru.sber.prm.service.meta.MetaNsiService
+import tools.jackson.databind.node.ObjectNode
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
-import java.util.Optional
 import java.util.UUID
-import java.util.stream.Stream
 
 /**
- * Юнит-тесты [MetaAiObjectsHistoryService].
- *
- * Проверяют:
- * - чтение истории: маппинг событий, сортировку, пагинацию, пакетное получение ФИО,
- *   формулировку сообщения, валидацию параметров и доступность инициативы;
- * - запись событий: определение фактически изменившихся объектов инициатив,
- *   время последней синхронизации и ручные изменения КЭ;
- * - построение снимка отображаемых данных из META, EDAS и справочников НСИ.
+ * Интеграционные сценарии META: реальные сервисы, JPA, Liquibase и Embedded PostgreSQL.
+ * Kafka, Feign и авторизация внутренних HTTP-методов не входят в область теста.
  */
-@ExtendWith(MockKExtension::class)
-internal class MetaAiObjectsHistoryServiceTest {
+@Execution(ExecutionMode.SAME_THREAD)
+@ActiveProfiles("integration-test")
+@DirtiesContext(
+    classMode = DirtiesContext.ClassMode.AFTER_CLASS,
+)
+class MetaAiObjectSynchronizationIntegrationTest : AbstractJUnitIntegrationTest() {
 
-    private companion object {
-        const val INITIATIVE_ID = 10L
-        const val PAGE = 0
-        const val SIZE = 20
+    @Autowired
+    private lateinit var metaAiAgentService: MetaAiAgentService
 
-        const val AI_AGENT_STATUS_DIRECTORY = "ai_agent_status"
-        const val CRITICALITY_DIRECTORY = "as_criticality_type"
-        const val CONTROL_OBJECT_STATUS_DIRECTORY = "as_status_type"
+    @Autowired
+    private lateinit var metaControlObjectService: MetaControlObjectService
 
-        val EVENT_AT: LocalDateTime = LocalDateTime.of(2026, 11, 20, 12, 30)
+    @Autowired
+    private lateinit var metaNsiService: MetaNsiService
 
-        val SORT: Sort = Sort.by(Sort.Order.desc("createdAt"), Sort.Order.desc("id"))
-
-        val AGENT_GUID: UUID = UUID.fromString("11111111-1111-1111-1111-111111111111")
-        val CONTROL_GUID: UUID = UUID.fromString("22222222-2222-2222-2222-222222222222")
-        val CAFO_GUID: UUID = UUID.fromString("33333333-3333-3333-3333-333333333333")
-
-        val PILOT_DATE: OffsetDateTime = OffsetDateTime.of(2026, 5, 1, 0, 0, 0, 0, ZoneOffset.UTC)
-        val PRODUCTION_DATE: OffsetDateTime = OffsetDateTime.of(2026, 9, 1, 0, 0, 0, 0, ZoneOffset.UTC)
-
-        val SECOND_AGENT_GUID: UUID = UUID.fromString("44444444-4444-4444-4444-444444444444")
-        val PROCESS_GUID: UUID = UUID.fromString("55555555-5555-5555-5555-555555555555")
-        val PREVIOUS_SYNC_AT: OffsetDateTime = OffsetDateTime.of(2026, 11, 19, 12, 0, 0, 0, ZoneOffset.UTC)
-
-        const val OBJECT_ID = 512L
-        const val CI_SOLUTION = "CI12345678"
-
-        @JvmStatic
-        fun invalidParameters(): Stream<Arguments> = Stream.of(
-            Arguments.of(0L, 0, 20),
-            Arguments.of(-1L, 0, 20),
-            Arguments.of(INITIATIVE_ID, -1, 20),
-            Arguments.of(INITIATIVE_ID, 0, 0),
-            Arguments.of(INITIATIVE_ID, 0, 101)
-        )
-    }
-
-    @MockK
+    @Autowired
     private lateinit var aiAgentRepository: AIAgentRepository
 
-    @MockK
-    private lateinit var historyRepository: InitiativeAiObjectHistoryRepository
-
-    @MockK
-    private lateinit var userAccountService: UserAccountService
-
-    @MockK
-    private lateinit var messageProvider: MessageProvider
-
-    @MockK
+    @Autowired
     private lateinit var initiativeMetaAiObjectRepository: InitiativeMetaAiObjectRepository
 
-    @MockK
+    @Autowired
+    private lateinit var jiraIssueRepository: JiraIssueRepository
+
+    @Autowired
     private lateinit var metaAiAgentStateRepository: MetaAiAgentStateRepository
 
-    @MockK
+    @Autowired
     private lateinit var metaControlObjectStateRepository: MetaControlObjectStateRepository
 
-    @MockK
+    @Autowired
     private lateinit var metaNsiValueRepository: MetaNsiValueRepository
 
-    private lateinit var service: MetaAiObjectsHistoryService
+    @Autowired
+    private lateinit var statusRepository: StatusRepository
 
-    private val mapper = jacksonObjectMapper()
+    @Autowired
+    private lateinit var jdbcTemplate: JdbcTemplate
 
+    @Autowired
+    private lateinit var transactionTemplate: TransactionTemplate
+
+    private var initiativeId: Long = 0L
+    private var manualObjectId: Long = 0L
+    private var automaticObjectId: Long = 0L
+
+    /**
+     * Перед сценарием очищаются только данные этого теста,
+     * создаётся тестовая инициатива с ручной строкой AI-объекта
+     * и проверяется отсутствие snapshots META, EDAS и НСИ.
+     */
     @BeforeEach
     fun setUp() {
-        every { messageProvider[any()] } returns "Сообщение"
-        every { userAccountService.getUsersByIds(any()) } returns emptyMap()
-        givenInitiatives(INITIATIVE_ID)
-        every { initiativeMetaAiObjectRepository.flush() } just runs
-        givenRelations()
-        givenMetaAgents()
-        givenControlObjectsByGuid()
-        givenLocalControlObjects()
-        givenNsiValues()
+        cleanupTestData()
 
-        service = MetaAiObjectsHistoryService(
-            aiAgentRepository = aiAgentRepository,
-            historyRepository = historyRepository,
-            userAccountService = userAccountService,
-            messageProvider = messageProvider,
-            initiativeMetaAiObjectRepository = initiativeMetaAiObjectRepository,
-            metaAiAgentStateRepository = metaAiAgentStateRepository,
-            metaControlObjectStateRepository = metaControlObjectStateRepository,
-            metaNsiValueRepository = metaNsiValueRepository
-        )
+        transactionTemplate.executeWithoutResult { prepareInitiative() }
+
+        assertSnapshotsAbsent()
     }
 
-    // ==================== маппинг истории ====================
+    /**
+     * После сценария удаляются только данные этого теста.
+     */
+    @AfterEach
+    fun tearDown() {
+        cleanupTestData()
+    }
+
+    /**
+     * Сквозной сценарий первичного сопоставления агента META с инициативой.
+     */
+    @Test
+    fun `should link manually created initiative to META AI agent after EDAS arrives`() {
+        val eventsBeforeScenario = metaSyncEventCount()
+
+        assertThat(eventsBeforeScenario)
+            .describedAs("Перед сценарием у тестовой инициативы не должно быть истории META_SYNC")
+            .isZero()
+
+        assertNewMetaSyncEvent("AI Agent") { receiveAiAgent() }
+        assertStateAfterAiAgent()
+
+        assertNewMetaSyncEvent("EDAS") { receiveControlObject() }
+        assertStateAfterControlObject()
+
+        receiveNsiItems()
+        assertStateAfterNsi()
+
+        assertMetaSyncHistory()
+        assertEquals(5, historyEvents().size)
+
+        assertFinalDatabaseState()
+    }
+
+    /** Сначала приходит агент. До EDAS нет основания присвоить ему ручной КЭ. */
+    @Test
+    fun `agent before EDAS stays partial until EDAS resolves the CI`() {
+        assertNewMetaSyncEvent("Агент без EDAS") { receiveAiAgent() }
+        assertStateAfterAiAgent()
+        assertThat(metaControlObjectStateRepository.existsById(CONTROL_OBJECT_GUID)).isFalse()
+
+        assertNewMetaSyncEvent("Поздний EDAS") { receiveControlObject() }
+        assertStateAfterControlObject()
+        assertThat(historyEvents().map { it.changedObjectsCount }).containsExactly(1, 2)
+    }
+
+    /** Обратный порядок. КЭ уже известен при первой обработке агента. */
+    @Test
+    fun `EDAS before agent links the existing manual row immediately`() {
+        receiveControlObject()
+        val manual = findObjectRows().single()
+        assertThat(manual.id).isEqualTo(manualObjectId)
+        assertThat(manual.metaAgentGuid).isNull()
+        assertThat(manual.syncStatus).isEqualTo(InitiativeMetaAiObjectSyncStatus.PENDING_SYNC)
+        assertThat(metaAiAgentStateRepository.existsById(META_AGENT_GUID)).isFalse()
+
+        assertNewMetaSyncEvent("Сопоставление по известному КЭ") { receiveAiAgent() }
+        assertLinkedManual()
+        assertThat(findObjectRows().none { it.isActive && it.source == InitiativeMetaAiObjectSource.META_SYNC }).isTrue()
+    }
 
     @Test
-    fun `should map history events to response`() {
-        givenHistory(
-            history(id = 100L, changedObjectsCount = 3, createdBy = null, createdByName = null),
-            history(id = 101L, changedObjectsCount = 1, createdAt = EVENT_AT, createdBy = null)
+    fun `identical deliveries of all five messages preserve snapshots relations and history`() {
+        linkManual()
+        receiveNsiItems()
+        assertStateAfterNsi()
+
+        assertNoDatabaseChange("Повтор агента") { receiveAiAgent() }
+        assertNoDatabaseChange("Повтор EDAS") { receiveControlObject() }
+        nsiMessages().forEach { (path, expectation) ->
+            assertNoDatabaseChange("Повтор ${expectation.directory}") {
+                metaNsiService.synchronize(readJson(path))
+            }
+        }
+        assertLinkedManual()
+    }
+
+    /** Содержимое намеренно отличается, чтобы проверялось именно сравнение версий. */
+    @Test
+    fun `older messages cannot overwrite newer values or change links`() {
+        linkManual()
+        receiveNsiItems()
+        val older = SNAPSHOT_VERSION.minusMinutes(1).toString()
+        assertNoDatabaseChange("Устаревший агент") {
+            metaAiAgentService.synchronize(readJson(AI_AGENT_JSON).apply {
+                put("date_last_change", older)
+                put("name", "Устаревшее имя")
+                put("crossgoal", UNKNOWN_KEY)
+            })
+        }
+        assertNoDatabaseChange("Устаревший EDAS") {
+            metaControlObjectService.synchronize(readJson(EDAS_CONTROL_OBJECT_JSON).apply {
+                put("date_last_change", older)
+                put("service_desk_id", "CI00000099")
+            })
+        }
+        nsiMessages().forEach { (path, expectation) ->
+            assertNoDatabaseChange("Устаревший ${expectation.directory}") {
+                metaNsiService.synchronize(readJson(path).apply {
+                    put("ct_modify", older)
+                    put("cv_name", "Старое значение")
+                    put("cl_deleted", true)
+                })
+            }
+        }
+        assertLinkedManual()
+    }
+
+    @Test
+    fun `new agent version replaces attributes without changing the manual row id`() {
+        linkManual()
+        val ids = findObjectRows().map { it.id }
+        val update = nextAgent().apply {
+            put("name", "Обновлённый агент")
+            put("description", "Новое описание")
+            put("is_agent", false)
+            remove("gigausage")
+        }
+        assertNewMetaSyncEvent("Обновление агента") { metaAiAgentService.synchronize(update) }
+        val snapshot = metaAiAgentStateRepository.findById(META_AGENT_GUID).orElseThrow()
+        assertEquals(update, snapshot.rawPayload)
+        assertEquals(NEXT_VERSION.toInstant(), snapshot.sourceChangedAt.toInstant())
+        assertEquals("Обновлённый агент", snapshot.name)
+        assertEquals("Новое описание", snapshot.description)
+        assertEquals(false, snapshot.isAgent)
+        assertThat(snapshot.gigausage).isNull()
+        assertEquals(ids, findObjectRows().map { it.id })
+        val linked = assertLinkedManual()
+        assertEquals("Обновлённый агент", linked.name)
+        assertEquals(false, linked.isAgent)
+        assertThat(linked.gigausage).isNull()
+        assertThat(historyEvents().last().changedObjectsCount).isEqualTo(1)
+        assertNoDatabaseChange("Повтор обновления") { metaAiAgentService.synchronize(update.deepCopy()) }
+    }
+
+    /** У агентов разные id и ci, общий КЭ определяется через один модуль EDAS. */
+    @Test
+    fun `two agents sharing a CI release manual row and remaining agent rebinds`() {
+        linkManual()
+        val second = readJson(AI_AGENT_JSON).apply {
+            put("id", SECOND_AGENT_GUID.toString())
+            put("ci", "AG-00000002")
+            put("name", "Второй агент")
+        }
+        assertNewMetaSyncEvent("Второй агент") { metaAiAgentService.synchronize(second) }
+        assertEquals(second, metaAiAgentStateRepository.findById(SECOND_AGENT_GUID).orElseThrow().rawPayload)
+        assertReleasedManual()
+        val active = findObjectRows().filter { it.isActive }
+        assertThat(active).hasSize(3)
+        val automatic = active.filter { it.source == InitiativeMetaAiObjectSource.META_SYNC }
+        assertThat(automatic).hasSize(2)
+        assertThat(automatic.map { it.metaAgentGuid }).containsExactlyInAnyOrder(META_AGENT_GUID, SECOND_AGENT_GUID)
+        automatic.forEach {
+            assertEquals(MANUAL_CI_SOLUTION, it.ciSolution)
+            assertEquals(CROSSGOAL_KEY, it.crossgoal)
+            assertEquals(InitiativeMetaAiObjectSyncStatus.SYNCED, it.syncStatus)
+            assertEquals(1, activeRelationCountByGuid(requireNotNull(it.metaAgentGuid)))
+        }
+        assertEquals("Второй агент", automatic.single { it.metaAgentGuid == SECOND_AGENT_GUID }.name)
+        assertNoDatabaseChange("Повтор второго агента") { metaAiAgentService.synchronize(second.deepCopy()) }
+
+        val detached = second.deepCopy().apply {
+            put("date_last_change", NEXT_VERSION.toString())
+            putNull("crossgoal")
+        }
+        assertNewMetaSyncEvent("Устранение неоднозначности") { metaAiAgentService.synchronize(detached) }
+        assertLinkedManual()
+        assertEquals(0, activeRelationCountByGuid(SECOND_AGENT_GUID))
+        assertEquals(detached, metaAiAgentStateRepository.findById(SECOND_AGENT_GUID).orElseThrow().rawPayload)
+    }
+
+    @Test
+    fun `changing crossgoal moves the agent to another initiative and records both events`() {
+        linkManual()
+        val destinationId = requireNotNull(transactionTemplate.execute {
+            createInitiative(SECOND_KEY, SECOND_JIRA_ID).id
+        })
+        val before = testMetaSyncEvents()
+        val move = nextAgent().apply { put("crossgoal", SECOND_KEY) }
+        metaAiAgentService.synchronize(move)
+        assertEquals(move, metaAiAgentStateRepository.findById(META_AGENT_GUID).orElseThrow().rawPayload)
+        assertReleasedManual()
+        assertEquals(1, findObjectRows().count { it.isActive })
+        val target = findObjectRows(destinationId).single { it.isActive }
+        assertEquals(InitiativeMetaAiObjectSource.META_SYNC, target.source)
+        assertEquals(InitiativeMetaAiObjectSyncStatus.SYNCED, target.syncStatus)
+        assertEquals(SECOND_KEY, target.crossgoal)
+        assertEquals(META_AGENT_GUID, target.metaAgentGuid)
+        assertEquals(MANUAL_CI_SOLUTION, target.ciSolution)
+        assertEquals(AGENT_NAME, target.name)
+        assertEquals(1, activeRelationCountByGuid())
+        val events = testMetaSyncEvents() - before.toSet()
+        assertThat(events.map { it.initiativeId }).containsExactlyInAnyOrder(initiativeId, destinationId)
+        events.forEach { assertEquals(1, it.changedObjectsCount) }
+        assertNoDatabaseChange("Повтор переноса") { metaAiAgentService.synchronize(move.deepCopy()) }
+    }
+
+    @Test
+    fun `clearing crossgoal detaches agent and restores the original manual CI`() {
+        linkManual()
+        val detached = nextAgent().apply { putNull("crossgoal") }
+        assertNewMetaSyncEvent("Снятие связи") { metaAiAgentService.synchronize(detached) }
+        val snapshot = metaAiAgentStateRepository.findById(META_AGENT_GUID).orElseThrow()
+        assertEquals(detached, snapshot.rawPayload)
+        assertThat(snapshot.crossgoal).isNull()
+        assertEquals(NEXT_VERSION.toInstant(), snapshot.sourceChangedAt.toInstant())
+        assertReleasedManual()
+        assertEquals(1, findObjectRows().count { it.isActive })
+        assertEquals(0, activeRelationCountByGuid())
+        assertNoDatabaseChange("Повтор отвязки") { metaAiAgentService.synchronize(detached.deepCopy()) }
+    }
+
+    /** Совпадения только по КЭ недостаточно даже при наличии EDAS. */
+    @Test
+    fun `unknown crossgoal stores only the snapshot even if CI matches`() {
+        receiveControlObject()
+        assertEquals(0L, jdbcTemplate.queryForObject(
+            "select count(*) from ai_agent where agent_id = ?", Long::class.javaObjectType, UNKNOWN_KEY,
+        ) ?: error("Не получено количество инициатив"))
+        val before = findObjectRows()
+        val history = testMetaSyncEvents()
+        val orphan = readJson(AI_AGENT_JSON).apply { put("crossgoal", UNKNOWN_KEY) }
+        metaAiAgentService.synchronize(orphan)
+        val snapshot = metaAiAgentStateRepository.findById(META_AGENT_GUID).orElseThrow()
+        assertEquals(orphan, snapshot.rawPayload)
+        assertEquals(UNKNOWN_KEY, snapshot.crossgoal)
+        assertEquals(CONTROL_OBJECT_GUID, snapshot.moduleControlObjectId)
+        assertEquals(before, findObjectRows())
+        assertEquals(0, activeRelationCountByGuid())
+        assertEquals(0L, jdbcTemplate.queryForObject(
+            "select count(*) from ai_agent where agent_id = ?", Long::class.javaObjectType, UNKNOWN_KEY,
+        ) ?: error("Не получено количество инициатив"))
+        assertEquals(history, testMetaSyncEvents())
+    }
+
+    @Test
+    fun `agent requires id and date_last_change`() {
+        assertRequiredFields(AI_AGENT_JSON, listOf("id", "date_last_change"), metaAiAgentService::synchronize)
+    }
+
+    @Test
+    fun `EDAS requires guid and date_last_change`() {
+        assertRequiredFields(EDAS_CONTROL_OBJECT_JSON, listOf("guid", "date_last_change"), metaControlObjectService::synchronize)
+    }
+
+    @Test
+    fun `NSI requires directory and ck_id`() {
+        assertRequiredFields(NSI_AGENT_STATUS_JSON, listOf("directory", "ck_id"), metaNsiService::synchronize)
+        assertRejected("directory", readJson(NSI_AGENT_STATUS_JSON).apply { put("directory", "  ") }, metaNsiService::synchronize)
+    }
+
+    private fun assertRequiredFields(path: String, fields: List<String>, send: (ObjectNode) -> Unit) {
+        fields.forEach { field ->
+            val original = readJson(path)
+            assertThat(original.hasNonNull(field)).describedAs("Исходный ресурс $path, поле $field").isTrue()
+            assertRejected(field, original.deepCopy().apply { remove(field) }, send)
+            assertRejected(field, original.deepCopy().apply { putNull(field) }, send)
+        }
+    }
+
+    private fun assertRejected(field: String, payload: ObjectNode, send: (ObjectNode) -> Unit) {
+        assertNoDatabaseChange("Ошибка валидации $field") {
+            val error = assertThrows(AiBadRequestException::class.java) { send(payload) }
+            assertThat(error.message).contains(field)
+        }
+    }
+
+    private fun nextAgent(): ObjectNode = readJson(AI_AGENT_JSON).apply {
+        put("date_last_change", NEXT_VERSION.toString())
+    }
+
+    private fun linkManual() {
+        receiveAiAgent()
+        receiveControlObject()
+        assertLinkedManual()
+    }
+
+    private fun assertLinkedManual(): ObjectRow {
+        val row = findObjectRows().single { it.isActive }
+        assertEquals(manualObjectId, row.id)
+        assertEquals(InitiativeMetaAiObjectSource.MANUAL, row.source)
+        assertEquals(META_AGENT_GUID, row.metaAgentGuid)
+        assertEquals(CROSSGOAL_KEY, row.crossgoal)
+        assertEquals(MANUAL_CI_SOLUTION, row.manualCiSolution)
+        assertEquals(MANUAL_CI_SOLUTION, row.ciSolution)
+        assertEquals(InitiativeMetaAiObjectSyncStatus.SYNCED, row.syncStatus)
+        assertThat(row.lastSyncAt).isNotNull()
+        assertEquals(1, activeRelationCountByGuid())
+        return row
+    }
+
+    private fun assertReleasedManual() {
+        val row = findObjectRows().single { it.id == manualObjectId }
+        assertThat(row.isActive).isTrue()
+        assertEquals(InitiativeMetaAiObjectSource.MANUAL, row.source)
+        assertEquals(InitiativeMetaAiObjectSyncStatus.PENDING_SYNC, row.syncStatus)
+        assertEquals(MANUAL_CI_SOLUTION, row.ciSolution)
+        assertEquals(MANUAL_CI_SOLUTION, row.manualCiSolution)
+        assertThat(row.metaAgentGuid).isNull()
+        assertThat(row.crossgoal).isNull()
+        assertThat(row.name).isNull()
+        assertThat(row.isAgent).isNull()
+        assertThat(row.gigausage).isNull()
+        assertThat(row.lastSyncAt).isNull()
+    }
+
+    private fun assertNoDatabaseChange(step: String, action: () -> Unit) {
+        val before = databaseState()
+        action()
+        assertEquals(before, databaseState(), step)
+    }
+
+    /** Сравниваем в том числе raw_payload, технические даты и неактивные строки. */
+    private fun databaseState(): Map<String, List<String>> = linkedMapOf(
+        "AI" to jdbcTemplate.queryForList(
+            "select to_jsonb(a)::text from meta_ai_agent_state a where meta_agent_guid in (?, ?) order by meta_agent_guid",
+            String::class.java, META_AGENT_GUID, SECOND_AGENT_GUID,
+        ),
+        "EDAS" to jdbcTemplate.queryForList(
+            "select to_jsonb(e)::text from meta_control_object_state e where guid = ?",
+            String::class.java, CONTROL_OBJECT_GUID,
+        ),
+        "NSI" to jdbcTemplate.queryForList(
+            "select to_jsonb(n)::text from meta_nsi_value n where value in (?, ?, ?) order by directory, value",
+            String::class.java, AGENT_STATUS_GUID.toString(), CRITICALITY_GUID.toString(), CONTROL_OBJECT_STATUS_GUID.toString(),
+        ),
+        "Связи" to jdbcTemplate.queryForList(
+            """
+            select to_jsonb(r)::text from initiative_meta_ai_object r
+            where initiative_id in (select id from ai_agent where agent_id in (?, ?, ?))
+               or meta_agent_guid in (?, ?)
+            order by id
+            """.trimIndent(),
+            String::class.java, CROSSGOAL_KEY, SECOND_KEY, UNKNOWN_KEY, META_AGENT_GUID, SECOND_AGENT_GUID,
+        ),
+        "История" to testMetaSyncEvents().map { it.toString() },
+    )
+
+    private fun createInitiative(key: String, jiraId: String): AIAgentEntity {
+        val analysisStatus = requireNotNull(
+            statusRepository.findAll()
+                .firstOrNull { it.code == ANALYSIS_STATUS_CODE }
+        ) {
+            "В справочнике отсутствует статус $ANALYSIS_STATUS_CODE"
+        }
+
+        val initiative = aiAgentRepository.saveAndFlush(
+            AIAgentEntity(
+                agentId = key,
+                agentName = MANUAL_INITIATIVE_NAME,
+                agentJiraUrl = key,
+                agentStatus = analysisStatus,
+            ).apply {
+                disabled = false
+                created = LocalDateTime.now()
+            }
         )
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
 
-        assertThat(result.content).hasSize(2)
-        val first = result.content[0]
-        assertThat(first.id).isEqualTo(100L)
-        assertThat(first.eventAt).isEqualTo(EVENT_AT)
-        assertThat(first.eventType).isEqualTo(InitiativeAiObjectEventType.FILE_IMPORT)
-        assertThat(first.changedObjectsCount).isEqualTo(3)
-        assertThat(first.message).isEqualTo("Получены новые сведения по 3 объектам инициативы")
-        assertThat(first.editor).isEmpty()
-
-        assertThat(result.content[1].id).isEqualTo(101L)
-        assertThat(result.content[1].changedObjectsCount).isEqualTo(1)
-    }
-
-    // ==================== формулировка сообщения ====================
-
-    @ParameterizedTest(name = "FILE_IMPORT changedObjectsCount = {0} -> {1}")
-    @CsvSource(
-        "0, 'Получены новые сведения по 0 объектам инициативы'",
-        "1, 'Получены новые сведения по 1 объекту инициативы'",
-        "2, 'Получены новые сведения по 2 объектам инициативы'",
-        "3, 'Получены новые сведения по 3 объектам инициативы'",
-        "11, 'Получены новые сведения по 11 объектам инициативы'",
-        "21, 'Получены новые сведения по 21 объекту инициативы'",
-        "22, 'Получены новые сведения по 22 объектам инициативы'"
-    )
-    fun `should build file import message from changed objects count`(
-        changedObjectsCount: Int,
-        expectedMessage: String
-    ) {
-        givenHistory(history(id = 1L, changedObjectsCount = changedObjectsCount))
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content.single().message).isEqualTo(expectedMessage)
-    }
-
-    @ParameterizedTest(name = "META_SYNC changedObjectsCount = {0} -> {1}")
-    @CsvSource(
-        "1, 'Получены новые сведения по 1 объекту инициативы'",
-        "3, 'Получены новые сведения по 3 объектам инициативы'",
-        "11, 'Получены новые сведения по 11 объектам инициативы'"
-    )
-    fun `should build meta sync message from changed objects count`(
-        changedObjectsCount: Int,
-        expectedMessage: String
-    ) {
-        givenHistory(
-            history(
-                id = 1L,
-                changedObjectsCount = changedObjectsCount,
-                eventType = InitiativeAiObjectEventType.META_SYNC
+        jiraIssueRepository.saveAndFlush(
+            JiraIssueEntity(
+                agent = initiative,
+                type = JIRA_INITIATIVE_TYPE,
+                project = CROSSGOAL_PROJECT,
+                jiraKey = key,
+                jiraId = jiraId,
+                jiraUrl = "$SIGMA_JIRA_URL_PREFIX$key",
             )
         )
 
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content.single().message).isEqualTo(expectedMessage)
+        return initiative
     }
 
-    @Test
-    fun `should build manual message with changed objects count`() {
-        givenHistory(
-            history(
-                id = 1L,
-                changedObjectsCount = 2,
-                eventType = InitiativeAiObjectEventType.MANUAL
+    private fun prepareInitiative() {
+        val initiative = createInitiative(CROSSGOAL_KEY, CROSSGOAL_JIRA_ID)
+        initiativeId = initiative.id
+
+        val manualObject = initiativeMetaAiObjectRepository.saveAndFlush(
+            InitiativeMetaAiObjectEntity(
+                initiative = initiative,
+                crossgoal = null,
+                name = MANUAL_INITIATIVE_NAME,
+                isAgent = false,
+                gigausage = null,
+                ciSolution = MANUAL_CI_SOLUTION,
+                manualCiSolution = MANUAL_CI_SOLUTION,
+                source = InitiativeMetaAiObjectSource.MANUAL,
+                isActive = true,
+                metaAgentGuid = null,
+                syncStatus = InitiativeMetaAiObjectSyncStatus.PENDING_SYNC,
             )
         )
 
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content.single().message)
-            .isEqualTo("Изменены КЭ связанных объектов инициативы: 2")
+        manualObjectId = manualObject.id
     }
 
-    // ==================== сортировка и пагинация ====================
+    /**
+     * Шаг 1. Приём сообщения ИИ-агента META.
+     */
+    private fun receiveAiAgent() {
+        metaAiAgentService.synchronize(readJson(AI_AGENT_JSON))
+    }
 
-    @Test
-    fun `should request history sorted by createdAt and id descending`() {
-        val pageableSlot = slot<Pageable>()
-        every {
-            historyRepository.findByInitiativeId(INITIATIVE_ID, capture(pageableSlot))
-        } returns PageImpl(emptyList())
+    /**
+     * Шаг 2. Приём сообщения об объекте управления EDAS.
+     */
+    private fun receiveControlObject() {
+        metaControlObjectService.synchronize(readJson(EDAS_CONTROL_OBJECT_JSON))
+    }
 
-        service.getHistory(INITIATIVE_ID, PAGE, SIZE)
+    /**
+     * Шаг 3. Приём сообщений справочников META НСИ.
+     */
+    private fun nsiMessages() =
+        listOf(
+            NSI_AGENT_STATUS_JSON to NsiExpectation(NSI_AGENT_STATUS_DIRECTORY, AGENT_STATUS_GUID.toString(), AGENT_STATUS_NAME),
+            NSI_CRITICALITY_JSON to NsiExpectation(NSI_CRITICALITY_DIRECTORY, CRITICALITY_GUID.toString(), CRITICALITY_NAME),
+            NSI_CONTROL_OBJECT_STATUS_JSON to NsiExpectation(NSI_CONTROL_OBJECT_STATUS_DIRECTORY, CONTROL_OBJECT_STATUS_GUID.toString(), CONTROL_OBJECT_STATUS_NAME),
+        )
 
-        assertThat(pageableSlot.captured.pageNumber).isEqualTo(PAGE)
-        assertThat(pageableSlot.captured.pageSize).isEqualTo(SIZE)
-        assertThat(pageableSlot.captured.sort).isEqualTo(SORT)
-        assertThat(pageableSlot.captured.sort.toList().map { it.property to it.direction })
-            .containsExactly(
-                "createdAt" to Sort.Direction.DESC,
-                "id" to Sort.Direction.DESC
+    private fun receiveNsiItems() {
+        nsiMessages().forEach { (path, expectation) ->
+            assertNewMetaSyncEvent(expectation.directory) {
+                metaNsiService.synchronize(readJson(path))
+            }
+            assertThat(resolveNsiName(expectation.directory, expectation.value))
+                .describedAs("Расшифровка НСИ: ${expectation.directory}")
+                .isEqualTo(expectation.name)
+        }
+    }
+
+    /**
+     * Проверяет состояние после прихода ИИ-агента: snapshot сохранён,
+     * создана автоматическая связь PARTIAL, ручная строка сохранена.
+     *
+     * Проверки выполняются в отдельных транзакциях,
+     * после завершения транзакции синхронизации.
+     */
+    private fun assertStateAfterAiAgent() {
+        assertThat(findObjectRows()).hasSize(2)
+        val agent = requireNotNull(
+            transactionTemplate.execute { metaAiAgentStateRepository.findById(META_AGENT_GUID).orElse(null) }
+        ) {
+            "Snapshot ИИ-агента META должен быть сохранён"
+        }
+
+        assertThat(agent.ci).isEqualTo(AGENT_NUMBER)
+        assertThat(agent.crossgoal).isEqualTo(CROSSGOAL_KEY)
+        assertThat(agent.name).isEqualTo(AGENT_NAME)
+        assertThat(agent.description).isEqualTo(AGENT_DESCRIPTION)
+        assertThat(agent.isAgent == true).describedAs("isAgent").isTrue()
+        assertThat(agent.gigausage).isEqualTo(GIGAUSAGE_ID)
+        assertThat(agent.maturity).isEqualTo(AGENT_MATURITY)
+        assertThat(agent.status).isEqualTo(AGENT_STATUS_GUID.toString())
+        assertThat(agent.criticality).isEqualTo(CRITICALITY_GUID.toString())
+        assertThat(agent.moduleControlObjectId).isEqualTo(CONTROL_OBJECT_GUID)
+        assertThat(agent.processAbsent == true).describedAs("processAbsent").isTrue()
+        assertEquals(readJson(AI_AGENT_JSON).get("process"), agent.process, "Массив процессов")
+        assertThat(agent.g1LlmUsage == true).describedAs("g1LlmUsage").isTrue()
+        assertThat(agent.g2ExternalSources == true).describedAs("g2ExternalSources").isTrue()
+        assertThat(agent.g3ToolsSelect == true).describedAs("g3ToolsSelect").isTrue()
+        assertThat(agent.g4AgentCycle == true).describedAs("g4AgentCycle").isTrue()
+        assertThat(agent.g5Reproducibility == true).describedAs("g5Reproducibility").isTrue()
+        assertThat(agent.sourceChangedAt.toInstant()).isEqualTo(SNAPSHOT_VERSION.toInstant())
+        assertEquals(readJson(AI_AGENT_JSON), agent.rawPayload, "Полный raw_payload AI")
+        assertThat(agent.receivedAt).isNotNull()
+
+        val rows = findObjectRows()
+
+        val manual = rows.single { it.id == manualObjectId }
+
+        assertThat(manual.isActive)
+            .describedAs("Исходная ручная строка не должна удаляться до прихода EDAS")
+            .isTrue()
+        assertThat(manual.source).isEqualTo(InitiativeMetaAiObjectSource.MANUAL)
+        assertThat(manual.metaAgentGuid)
+            .describedAs("Ручную строку нельзя связывать с агентом только по CROSSGOAL")
+            .isNull()
+        assertThat(manual.manualCiSolution).isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(manual.syncStatus).isEqualTo(InitiativeMetaAiObjectSyncStatus.PENDING_SYNC)
+
+        val automatic = rows.single { it.source == InitiativeMetaAiObjectSource.META_SYNC }
+        automaticObjectId = automatic.id
+
+        assertThat(automatic.isActive).describedAs("Автоматическая связь должна быть действующей").isTrue()
+        assertThat(automatic.metaAgentGuid).isEqualTo(META_AGENT_GUID)
+        assertThat(automatic.crossgoal).isEqualTo(CROSSGOAL_KEY)
+        assertThat(automatic.syncStatus)
+            .describedAs("Без EDAS КЭ не определён, поэтому статус PARTIAL")
+            .isEqualTo(InitiativeMetaAiObjectSyncStatus.PARTIAL)
+        assertThat(automatic.ciSolution)
+            .describedAs("КЭ автоматической записи отсутствует до прихода EDAS")
+            .isNull()
+        assertThat(automatic.name).isEqualTo(AGENT_NAME)
+        assertThat(automatic.isAgent == true).describedAs("isAgent").isTrue()
+        assertThat(automatic.gigausage).isEqualTo(GIGAUSAGE_ID)
+
+        assertThat(rows.filter { it.isActive }).describedAs("У инициативы две действующие строки: ручная и автоматическая").hasSize(2)
+        assertThat(activeRelationCountByGuid()).isEqualTo(1)
+    }
+
+    /**
+     * Проверяет состояние после прихода EDAS: snapshot объекта управления сохранён,
+     * GUID агента привязан к исходной ручной строке, статус SYNCED.
+     */
+    private fun assertStateAfterControlObject() {
+        assertThat(findObjectRows()).hasSize(2)
+        val controlObject = requireNotNull(
+            transactionTemplate.execute {
+                metaControlObjectStateRepository.findById(CONTROL_OBJECT_GUID).orElse(null)
+            }
+        ) {
+            "Snapshot объекта управления EDAS должен быть сохранён"
+        }
+
+        assertThat(controlObject.kafkaId).isEqualTo(EDAS_KAFKA_ID)
+        assertThat(controlObject.code).isEqualTo(EDAS_CODE)
+        assertThat(controlObject.serviceDeskId).isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(controlObject.shortName).isEqualTo(EDAS_SHORT_NAME)
+        assertThat(controlObject.fullName).isEqualTo(EDAS_FULL_NAME)
+        assertThat(controlObject.status).isEqualTo(CONTROL_OBJECT_STATUS_GUID.toString())
+        assertThat(controlObject.aiTechnologies == true).describedAs("aiTechnologies").isTrue()
+        assertThat(controlObject.releasedInPilotOperationDate?.toInstant()).isEqualTo(EDAS_PILOT_DATE.toInstant())
+        assertThat(controlObject.releasedInProductionOperationDate?.toInstant()).isEqualTo(EDAS_PRODUCTION_DATE.toInstant())
+        assertThat(controlObject.releaseNameProduction).isEqualTo(EDAS_RELEASE_NAME)
+        assertThat(controlObject.releaseUrlProduction).isEqualTo(EDAS_RELEASE_URL)
+        assertThat(controlObject.dateCreate?.toInstant()).isEqualTo(EDAS_CREATE_DATE.toInstant())
+        assertThat(controlObject.dateLastChange.toInstant()).isEqualTo(SNAPSHOT_VERSION.toInstant())
+        assertEquals(readJson(EDAS_CONTROL_OBJECT_JSON), controlObject.rawPayload, "Полный raw_payload EDAS")
+
+        val rows = findObjectRows()
+
+        val linked = rows.single { it.id == manualObjectId }
+
+        assertThat(linked.source)
+            .describedAs("При сопоставлении ручная строка изменяется, но не заменяется автоматической")
+            .isEqualTo(InitiativeMetaAiObjectSource.MANUAL)
+        assertThat(linked.metaAgentGuid)
+            .describedAs("GUID агента META должен быть привязан к исходной ручной строке")
+            .isEqualTo(META_AGENT_GUID)
+        assertThat(linked.ciSolution).isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(linked.manualCiSolution)
+            .describedAs("Исходный ручной КЭ должен сохраниться")
+            .isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(linked.syncStatus).isEqualTo(InitiativeMetaAiObjectSyncStatus.SYNCED)
+        assertThat(linked.lastSyncAt).isNotNull()
+        assertThat(linked.name).isEqualTo(AGENT_NAME)
+        assertThat(linked.isAgent == true).describedAs("isAgent").isTrue()
+        assertThat(linked.gigausage).isEqualTo(GIGAUSAGE_ID)
+        assertThat(linked.isActive == true).describedAs("isActive").isTrue()
+
+        val activeRows = rows.filter { it.isActive }
+
+        assertThat(activeRows).describedAs("У инициативы остаётся ровно одна действующая запись").hasSize(1)
+        assertThat(activeRows.single().id).isEqualTo(manualObjectId)
+
+        val partialAutomatic = rows.single { it.id == automaticObjectId }
+        assertThat(partialAutomatic.metaAgentGuid).isNull()
+        assertThat(partialAutomatic.ciSolution).isNull()
+        assertThat(partialAutomatic.source).isEqualTo(InitiativeMetaAiObjectSource.META_SYNC)
+        assertThat(partialAutomatic.isActive)
+            .describedAs("Ранее созданная PARTIAL-запись должна быть деактивирована")
+            .isFalse()
+
+        assertThat(activeRelationCountByGuid()).isEqualTo(1)
+    }
+
+    /**
+     * Проверяет состояние после прихода справочников: три значения НСИ сохранены,
+     * связь агента осталась SYNCED, новые связи не появились.
+     */
+    private fun assertStateAfterNsi() {
+        val expectedDirectories = nsiMessages().map { it.second }
+
+        val storedValues = transactionTemplate.execute {
+            metaNsiValueRepository.findAll()
+                .filter { stored ->
+                    expectedDirectories.any { it.directory == stored.id.directory && it.value == stored.id.value }
+                }
+        }.orEmpty()
+
+        assertThat(storedValues)
+            .describedAs("В meta_nsi_value сохранены три ожидаемые записи")
+            .hasSize(expectedDirectories.size)
+
+        expectedDirectories.forEach { expectation ->
+            val stored = storedValues.single {
+                it.id.directory == expectation.directory && it.id.value == expectation.value
+            }
+
+            assertThat(stored.id.value).isEqualTo(expectation.value)
+            assertThat(stored.name).isEqualTo(expectation.name)
+            assertThat(stored.sourceChangedAt?.toInstant()).isEqualTo(SNAPSHOT_VERSION.toInstant())
+            assertThat(stored.isActive == true).describedAs("isActive").isTrue()
+        }
+
+        assertThat(resolveNsiName(NSI_AGENT_STATUS_DIRECTORY, AGENT_STATUS_GUID.toString())).isEqualTo(AGENT_STATUS_NAME)
+        assertThat(resolveNsiName(NSI_CRITICALITY_DIRECTORY, CRITICALITY_GUID.toString())).isEqualTo(CRITICALITY_NAME)
+        assertThat(resolveNsiName(NSI_CONTROL_OBJECT_STATUS_DIRECTORY, CONTROL_OBJECT_STATUS_GUID.toString()))
+            .isEqualTo(CONTROL_OBJECT_STATUS_NAME)
+
+        val activeRows = findObjectRows().filter { it.isActive }
+
+        assertThat(activeRows).describedAs("Справочники не создают новых связей").hasSize(1)
+        assertThat(activeRows.single().syncStatus).isEqualTo(InitiativeMetaAiObjectSyncStatus.SYNCED)
+        assertThat(activeRelationCountByGuid()).isEqualTo(1)
+    }
+
+    /**
+     * Проверяет историю каждой операции по новым ID событий, а не по общему
+     * количеству событий или времени создания. Проверяем одну запись на инициативу
+     * за обработку сообщения, которое изменило отображаемые данные.
+     * Тест выполняется без параллельной обработки посторонних событий в этой БД.
+     */
+    private fun assertNewMetaSyncEvent(step: String, action: () -> Unit) {
+        val existingEventIds = testMetaSyncEvents().map { it.id }.toSet()
+
+        action()
+
+        val newEvents = testMetaSyncEvents().filter { it.id !in existingEventIds }
+        assertThat(newEvents)
+            .describedAs("$step: ожидается одно новое событие META_SYNC по затронутой инициативе")
+            .hasSize(1)
+
+        newEvents.forEach { event ->
+            assertThat(event.initiativeId).describedAs("$step: инициатива события").isEqualTo(initiativeId)
+            assertThat(event.eventType).isEqualTo(InitiativeAiObjectEventType.META_SYNC.name)
+            assertThat(event.changedObjectsCount).describedAs("$step: количество изменённых объектов").isGreaterThan(0)
+        }
+    }
+
+    /** Проверяет итоговую историю тестовой инициативы. */
+    private fun assertMetaSyncHistory() {
+        val events = historyEvents()
+        assertThat(events).describedAs("История автоматической синхронизации должна быть создана").isNotEmpty()
+        events.forEach { event ->
+            assertThat(event.initiativeId).isEqualTo(initiativeId)
+            assertThat(event.eventType).isEqualTo(InitiativeAiObjectEventType.META_SYNC.name)
+            assertThat(event.changedObjectsCount).isGreaterThan(0)
+        }
+    }
+
+    /**
+     * Повторно читает итоговое состояние PostgreSQL по тестовым идентификаторам.
+     */
+    private fun assertFinalDatabaseState() {
+        val snapshotCount = jdbcTemplate.queryForObject(
+            "select count(*) from meta_ai_agent_state where meta_agent_guid = ?::uuid",
+            Long::class.java,
+            META_AGENT_GUID.toString(),
+        )
+
+        assertThat(snapshotCount).describedAs("Один snapshot AI").isEqualTo(1)
+
+        val controlObjectCount = jdbcTemplate.queryForObject(
+            "select count(*) from meta_control_object_state where guid = ?::uuid",
+            Long::class.java,
+            CONTROL_OBJECT_GUID.toString(),
+        )
+
+        assertThat(controlObjectCount).describedAs("Один snapshot EDAS").isEqualTo(1)
+
+        val nsiCount = jdbcTemplate.queryForObject(
+            """
+            select count(*) from meta_nsi_value
+            where (directory, value) in ((?, ?), (?, ?), (?, ?))
+            """.trimIndent(),
+            Long::class.java,
+            NSI_AGENT_STATUS_DIRECTORY, AGENT_STATUS_GUID.toString(),
+            NSI_CRITICALITY_DIRECTORY, CRITICALITY_GUID.toString(),
+            NSI_CONTROL_OBJECT_STATUS_DIRECTORY, CONTROL_OBJECT_STATUS_GUID.toString(),
+        )
+
+        assertThat(nsiCount).describedAs("Три тестовые записи НСИ").isEqualTo(3)
+
+        val activeRows = findObjectRows().filter { it.isActive }
+
+        assertThat(activeRows).describedAs("Одна действующая связь агента с инициативой").hasSize(1)
+
+        val relation = activeRows.single()
+
+        assertThat(relation.id).describedAs("ID исходной ручной записи сохраняется").isEqualTo(manualObjectId)
+        assertThat(relation.source).isEqualTo(InitiativeMetaAiObjectSource.MANUAL)
+        assertThat(relation.syncStatus).isEqualTo(InitiativeMetaAiObjectSyncStatus.SYNCED)
+        assertThat(relation.manualCiSolution).isEqualTo(MANUAL_CI_SOLUTION)
+        assertThat(relation.ciSolution).isEqualTo(MANUAL_CI_SOLUTION)
+
+        assertThat(activeRelationCountByGuid()).describedAs("Дублей действующих связей нет").isEqualTo(1)
+
+        assertThat(historyEvents()).describedAs("История автоматической синхронизации сохранена").isNotEmpty()
+    }
+
+    /**
+     * Проверяет, что snapshots META, EDAS и НСИ отсутствуют перед сценарием.
+     */
+    private fun assertSnapshotsAbsent() {
+        val present = transactionTemplate.execute {
+            metaAiAgentStateRepository.existsById(SECOND_AGENT_GUID) ||
+                    metaAiAgentStateRepository.findById(META_AGENT_GUID).isPresent ||
+                    metaControlObjectStateRepository.findById(CONTROL_OBJECT_GUID).isPresent ||
+                    metaNsiValueRepository.findAll().any { stored ->
+                        (stored.id.directory == NSI_AGENT_STATUS_DIRECTORY && stored.id.value == AGENT_STATUS_GUID.toString()) ||
+                                (stored.id.directory == NSI_CRITICALITY_DIRECTORY && stored.id.value == CRITICALITY_GUID.toString()) ||
+                                (stored.id.directory == NSI_CONTROL_OBJECT_STATUS_DIRECTORY && stored.id.value == CONTROL_OBJECT_STATUS_GUID.toString())
+                    }
+        }
+
+        assertThat(requireNotNull(present)).describedAs("Тестовые snapshots META отсутствуют перед сценарием").isFalse()
+    }
+
+    /**
+     * Возвращает все строки связей тестовой инициативы, включая деактивированные.
+     *
+     * Читается через SQL: после открепления автоматической связи
+     * её `meta_agent_guid` и `ci_solution` обнуляются, поэтому
+     * репозиторные выборки по КЭ такую строку уже не вернут.
+     */
+    private fun findObjectRows(targetId: Long = initiativeId): List<ObjectRow> = jdbcTemplate.query(
+        """
+        select id, source, sync_status, meta_agent_guid, crossgoal,
+               manual_ci_solution, ci_solution, name, is_agent, gigausage,
+               is_active, last_sync_at
+        from initiative_meta_ai_object
+        where initiative_id = ?
+        order by id
+        """.trimIndent(),
+        RowMapper { resultSet, _ ->
+            ObjectRow(
+                id = resultSet.getLong("id"),
+                source = InitiativeMetaAiObjectSource.valueOf(resultSet.getString("source")),
+                syncStatus = InitiativeMetaAiObjectSyncStatus.valueOf(resultSet.getString("sync_status")),
+                metaAgentGuid = resultSet.getString("meta_agent_guid")?.let(UUID::fromString),
+                crossgoal = resultSet.getString("crossgoal"),
+                manualCiSolution = resultSet.getString("manual_ci_solution"),
+                ciSolution = resultSet.getString("ci_solution"),
+                name = resultSet.getString("name"),
+                isAgent = resultSet.getObject("is_agent") as Boolean?,
+                gigausage = resultSet.getString("gigausage"),
+                isActive = resultSet.getBoolean("is_active"),
+                lastSyncAt = resultSet.getObject("last_sync_at", OffsetDateTime::class.java),
             )
-    }
-
-    @ParameterizedTest(name = "page = {0}, size = {1}")
-    @CsvSource(
-        "0, 1",
-        "0, 100",
-        "3, 20"
+        },
+        targetId,
     )
-    fun `should pass page and size to repository`(page: Int, size: Int) {
-        val pageableSlot = slot<Pageable>()
-        every {
-            historyRepository.findByInitiativeId(INITIATIVE_ID, capture(pageableSlot))
-        } returns PageImpl(emptyList())
 
-        service.getHistory(INITIATIVE_ID, page, size)
-
-        assertThat(pageableSlot.captured).isEqualTo(
-            PageRequest.of(page, size, Sort.by(Sort.Order.desc("createdAt"), Sort.Order.desc("id")))
-        )
-    }
-
-    @Test
-    fun `should keep page metadata in response`() {
-        val pageable = PageRequest.of(1, 2, Sort.by(Sort.Order.desc("createdAt"), Sort.Order.desc("id")))
-        every { historyRepository.findByInitiativeId(INITIATIVE_ID, pageable) } returns PageImpl(
-            listOf(history(id = 1L), history(id = 2L)),
-            pageable,
-            5L
+    /**
+     * Возвращает количество действующих связей тестового GUID агента.
+     */
+    private fun activeRelationCountByGuid(guid: UUID = META_AGENT_GUID): Int {
+        val count = jdbcTemplate.queryForObject(
+            """
+            select count(*)
+            from initiative_meta_ai_object
+            where meta_agent_guid = ?::uuid and is_active = true
+            """.trimIndent(),
+            Long::class.java,
+            guid.toString(),
         )
 
-        val result = service.getHistory(INITIATIVE_ID, 1, 2)
-
-        assertThat(result.totalElements).isEqualTo(5L)
-        assertThat(result.totalPages).isEqualTo(3)
-        assertThat(result.number).isEqualTo(1)
-        assertThat(result.size).isEqualTo(2)
-        assertThat(result.content).hasSize(2)
+        return requireNotNull(count).toInt()
     }
 
-    // ==================== пустая история ====================
-
-    @Test
-    fun `should return empty page without user lookup when history is absent`() {
-        givenHistory()
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content).isEmpty()
-        assertThat(result.totalElements).isZero()
-        // При пустой истории запрос пользователей не выполняется,
-        // внешнее обращение в prm-auth отсутствует.
-        verify(exactly = 0) { userAccountService.getUsersByIds(any()) }
-    }
-
-    @Test
-    fun `should not request users when createdBy is not numeric`() {
-        givenHistory(
-            history(id = 1L, createdBy = "ivanov"),
-            history(id = 2L, createdBy = "user-42")
+    /**
+     * Возвращает количество событий META_SYNC тестовой инициативы.
+     */
+    private fun metaSyncEventCount(): Long = requireNotNull(
+        jdbcTemplate.queryForObject(
+            """
+            select count(*)
+            from initiative_ai_object_history
+            where ai_agent_id = ? and event_type = ?
+            """.trimIndent(),
+            Long::class.java,
+            initiativeId,
+            InitiativeAiObjectEventType.META_SYNC.name,
         )
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content.map { it.editor }).containsExactly("ivanov", "user-42")
-        verify(exactly = 0) { userAccountService.getUsersByIds(any()) }
-        verify(exactly = 0) { userAccountService.getFullName(any()) }
-    }
-
-    // ==================== ФИО редакторов ====================
-
-    @Test
-    fun `should load unique user ids in one batch call and format full names`() {
-        givenHistory(
-            history(id = 1L, createdBy = "42"),
-            history(id = 2L, createdBy = "42"),
-            history(id = 3L, createdBy = "7")
-        )
-        val idsSlot = slot<Set<Long>>()
-        every { userAccountService.getUsersByIds(capture(idsSlot)) } returns mapOf(
-            42L to user(42L, lastName = "Иванов", firstName = "Иван", patronymic = "Иванович"),
-            7L to user(7L, lastName = "Петров", firstName = "Пётр", patronymic = null)
-        )
-        every { userAccountService.getFullName(any()) } answers {
-            val user = firstArg<UserAccountDto>()
-            listOfNotNull(user.lastName, user.firstName, user.patronymic).joinToString(" ")
-        }
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(idsSlot.captured).containsExactlyInAnyOrder(42L, 7L)
-        assertThat(result.content.map { it.editor })
-            .containsExactly("Иванов Иван Иванович", "Иванов Иван Иванович", "Петров Пётр")
-        verify(exactly = 1) { userAccountService.getUsersByIds(any()) }
-        verify(exactly = 3) { userAccountService.getFullName(any()) }
-    }
-
-    @Test
-    fun `should fall back to saved name when user is absent in prm-auth`() {
-        givenHistory(history(id = 1L, createdBy = "42", createdByName = "Сидоров Сидор"))
-        every { userAccountService.getUsersByIds(any()) } returns emptyMap()
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content.single().editor).isEqualTo("Сидоров Сидор")
-        verify(exactly = 0) { userAccountService.getFullName(any()) }
-    }
-
-    @Test
-    fun `should fall back to createdBy when user is absent and saved name is blank`() {
-        givenHistory(history(id = 1L, createdBy = "42", createdByName = "   "))
-        every { userAccountService.getUsersByIds(any()) } returns emptyMap()
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content.single().editor).isEqualTo("42")
-    }
-
-    @Test
-    fun `should return empty editor when all editor data is absent`() {
-        givenHistory(history(id = 1L, createdBy = null, createdByName = null))
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content.single().editor).isEmpty()
-    }
-
-    @Test
-    fun `should prefer prm-auth full name over saved name`() {
-        givenHistory(history(id = 1L, createdBy = "42", createdByName = "Сохранённое имя"))
-        every { userAccountService.getUsersByIds(any()) } returns
-                mapOf(42L to user(42L, lastName = "Иванов", firstName = "Иван"))
-        every { userAccountService.getFullName(any()) } returns "Иванов Иван"
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content.single().editor).isEqualTo("Иванов Иван")
-    }
-
-    // ==================== редактор события META_SYNC ====================
-
-    @Test
-    fun `should use META as editor of meta sync event`() {
-        givenHistory(
-            history(id = 1L, createdBy = "42", eventType = InitiativeAiObjectEventType.META_SYNC)
-        )
-        every { userAccountService.getUsersByIds(any()) } returns
-                mapOf(42L to user(42L, lastName = "Иванов", firstName = "Иван"))
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content.single().editor).isEqualTo("META")
-        verify(exactly = 0) { userAccountService.getFullName(any()) }
-    }
-
-    // ==================== проверка параметров запроса ====================
-
-    @ParameterizedTest(name = "initiativeId = {0}, page = {1}, size = {2} -> 400")
-    @MethodSource("invalidParameters")
-    fun `should reject invalid request parameters`(initiativeId: Long, page: Int, size: Int) {
-        val exception = assertThrows<AiBadRequestException> {
-            service.getHistory(initiativeId, page, size)
-        }
-
-        assertThat(exception.status).isEqualTo(HttpStatus.BAD_REQUEST)
-        assertThat(exception.errorCode).isEqualTo(IncorrectInputValue)
-        verify(exactly = 0) { aiAgentRepository.findById(any()) }
-        verify(exactly = 0) { historyRepository.findByInitiativeId(any(), any()) }
-    }
-
-    @ParameterizedTest(name = "initiativeId = 10, page = {0}, size = {1} -> допустимо")
-    @CsvSource(
-        "0, 1",
-        "0, 100",
-        "5, 50"
     )
-    fun `should accept boundary pagination values`(page: Int, size: Int) {
-        val pageableSlot = slot<Pageable>()
-        every {
-            historyRepository.findByInitiativeId(INITIATIVE_ID, capture(pageableSlot))
-        } returns PageImpl(emptyList())
 
-        service.getHistory(INITIATIVE_ID, page, size)
-
-        assertThat(pageableSlot.captured.pageNumber).isEqualTo(page)
-        assertThat(pageableSlot.captured.pageSize).isEqualTo(size)
-    }
-
-    // ==================== проверка существования инициативы ====================
-
-    @Test
-    fun `should throw not found when initiative does not exist`() {
-        every { aiAgentRepository.findById(INITIATIVE_ID) } returns Optional.empty()
-
-        val exception = assertThrows<AiNotFoundException> {
-            service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-        }
-
-        assertThat(exception.errorCode).isEqualTo(INITIATIVE_NOT_FOUND)
-        assertThat(exception.status).isEqualTo(HttpStatus.NOT_FOUND)
-        verify(exactly = 0) { historyRepository.findByInitiativeId(any(), any()) }
-    }
-
-    @Test
-    fun `should throw not found when initiative is disabled`() {
-        every { aiAgentRepository.findById(INITIATIVE_ID) } returns
-                Optional.of(AIAgentEntity(disabled = true).apply { id = INITIATIVE_ID })
-
-        val exception = assertThrows<AiNotFoundException> {
-            service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-        }
-
-        assertThat(exception.errorCode).isEqualTo(INITIATIVE_NOT_FOUND)
-        verify(exactly = 0) { historyRepository.findByInitiativeId(any(), any()) }
-    }
-
-    @Test
-    fun `should treat null disabled flag as available initiative`() {
-        every { aiAgentRepository.findById(INITIATIVE_ID) } returns
-                Optional.of(AIAgentEntity(disabled = null).apply { id = INITIATIVE_ID })
-        givenHistory()
-
-        val result = service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        assertThat(result.content).isEmpty()
-    }
-
-    // ==================== изоляция истории ====================
-
-    @Test
-    fun `should request history of the concrete initiative only`() {
-        val pageableSlot = slot<Pageable>()
-        every {
-            historyRepository.findByInitiativeId(INITIATIVE_ID, capture(pageableSlot))
-        } returns PageImpl(emptyList())
-
-        service.getHistory(INITIATIVE_ID, PAGE, SIZE)
-
-        verify(exactly = 1) { historyRepository.findByInitiativeId(eq(INITIATIVE_ID), any()) }
-        verify(exactly = 0) { historyRepository.findByInitiativeId(neq(INITIATIVE_ID), any()) }
-    }
-
-    // ==================== снимок отображаемых данных ====================
-
-    @Test
-    fun `should return empty snapshot when initiative ids are empty`() {
-        val snapshot = service.captureVisibleState(emptySet())
-
-        assertThat(snapshot).isEmpty()
-        verify(exactly = 0) { initiativeMetaAiObjectRepository.flush() }
-        verify(exactly = 0) { initiativeMetaAiObjectRepository.findActiveByInitiativeIds(any()) }
-        verify(exactly = 0) { metaAiAgentStateRepository.findAllById(any()) }
-        verify(exactly = 0) { metaControlObjectStateRepository.findAllById(any()) }
-        verify(exactly = 0) { metaControlObjectStateRepository.findAllByServiceDeskIdIn(any()) }
-        verify(exactly = 0) { metaNsiValueRepository.findAllById(any()) }
-    }
-
-    @Test
-    fun `should return empty snapshot when initiative has no active relations`() {
-        givenRelations()
-
-        val snapshot = service.captureVisibleState(setOf(INITIATIVE_ID))
-
-        assertThat(snapshot).isEmpty()
-        verify(exactly = 0) { metaAiAgentStateRepository.findAllById(any()) }
-        verify(exactly = 0) { metaControlObjectStateRepository.findAllById(any()) }
-        verify(exactly = 0) { metaNsiValueRepository.findAllById(any()) }
-    }
-
-    @Test
-    fun `should flush repository before building snapshot`() {
-        givenRelations()
-
-        service.captureVisibleState(setOf(INITIATIVE_ID))
-
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.flush() }
-        verifyOrder {
-            initiativeMetaAiObjectRepository.flush()
-            initiativeMetaAiObjectRepository.findActiveByInitiativeIds(setOf(INITIATIVE_ID))
-        }
-    }
-
-    @Test
-    fun `should build snapshot of meta bound agent with edas control object and nsi names`() {
-        givenMetaBoundSnapshot()
-
-        val snapshot = service.captureVisibleState(setOf(INITIATIVE_ID))
-
-        assertThat(snapshot.keys).containsExactly(OBJECT_ID)
-        assertThat(snapshot[OBJECT_ID]!!.initiativeId).isEqualTo(INITIATIVE_ID)
-        assertThat(snapshot[OBJECT_ID]!!.objectId).isEqualTo(OBJECT_ID)
-        assertThat(snapshot[OBJECT_ID]!!.data).isEqualTo(
-            VisibleData(
-                guid = AGENT_GUID,
-                ci = CI_SOLUTION,
-                name = "Ассистент кассовых операций",
-                isAgent = true,
-                gigausage = "GIGAUSAGE-1",
-                syncStatus = InitiativeMetaAiObjectSyncStatus.SYNCED.name,
-                metaLink = "https://meta.sber.ru/objects/512",
-                agentCi = "AGENT-CI-1",
-                description = "Описание агента",
-                crossgoal = "CROSSGOAL-1",
-                agentStatus = "ACTIVE",
-                agentStatusName = "Действует",
-                criticality = "HIGH",
-                criticalityName = "Высокая",
-                maturity = 4,
-                processAbsent = false,
-                process = "[\"$PROCESS_GUID\"]",
-                cafo = CAFO_GUID,
-                controlGuid = CONTROL_GUID,
-                controlName = "EDAS-система",
-                controlStatus = "OPERATION",
-                controlStatusName = "В эксплуатации",
-                pilotDate = PILOT_DATE.toInstant(),
-                productionDate = PRODUCTION_DATE.toInstant(),
-                releaseName = "Release 2.0",
-                releaseUrl = "https://release/2.0"
+    /** Возвращает события META_SYNC тестовых инициатив для проверки области изменений. */
+    private fun testMetaSyncEvents(): List<HistoryEventRow> = jdbcTemplate.query(
+        """
+        select id, ai_agent_id, event_type, changed_objects_count, created_at
+        from initiative_ai_object_history
+        where event_type = ?
+          and ai_agent_id in (select id from ai_agent where agent_id in (?, ?, ?))
+        order by id
+        """.trimIndent(),
+        RowMapper { resultSet, _ ->
+            HistoryEventRow(
+                id = resultSet.getLong("id"),
+                initiativeId = resultSet.getLong("ai_agent_id"),
+                eventType = resultSet.getString("event_type"),
+                changedObjectsCount = resultSet.getInt("changed_objects_count"),
+                createdAt = resultSet.getTimestamp("created_at")?.toLocalDateTime(),
             )
-        )
-
-        verify(exactly = 1) { metaAiAgentStateRepository.findAllById(setOf(AGENT_GUID)) }
-        verify(exactly = 1) { metaControlObjectStateRepository.findAllById(setOf(CONTROL_GUID)) }
-        verify(exactly = 0) { metaControlObjectStateRepository.findAllByServiceDeskIdIn(any()) }
-        verify(exactly = 1) {
-            metaNsiValueRepository.findAllById(
-                setOf(
-                    MetaNsiValueId(AI_AGENT_STATUS_DIRECTORY, "ACTIVE"),
-                    MetaNsiValueId(CRITICALITY_DIRECTORY, "HIGH"),
-                    MetaNsiValueId(CONTROL_OBJECT_STATUS_DIRECTORY, "OPERATION")
-                )
-            )
-        }
-    }
-
-    @Test
-    fun `should return empty release when both release names are absent`() {
-        val agent = agent()
-        val controlObject = controlObject(
-            releaseNameProduction = null,
-            releaseUrlProduction = null,
-            releaseNameTrial = "",
-            releaseUrlTrial = null
-        )
-        givenRelations(relation())
-        givenMetaAgents(agent)
-        givenControlObjectsByGuid(controlObject)
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.releaseName).isNull()
-        assertThat(data.releaseUrl).isNull()
-    }
-
-    @Test
-    fun `should use trial release when production release name is empty`() {
-        val controlObject = controlObject(
-            releaseNameProduction = "",
-            releaseUrlProduction = "https://release/production",
-            releaseNameTrial = "Trial 1.0",
-            releaseUrlTrial = "https://release/trial"
-        )
-        givenRelations(relation())
-        givenMetaAgents(agent())
-        givenControlObjectsByGuid(controlObject)
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.releaseName).isEqualTo("Trial 1.0")
-        assertThat(data.releaseUrl).isEqualTo("https://release/trial")
-    }
-
-    @Test
-    fun `should fall back to full name when control object has no short name`() {
-        val controlObject = controlObject(
-            shortName = "",
-            fullName = "Полное наименование системы"
-        )
-        givenRelations(relation())
-        givenMetaAgents(agent())
-        givenControlObjectsByGuid(controlObject)
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.controlName).isEqualTo("Полное наименование системы")
-    }
-
-    @Test
-    fun `should ignore inactive nsi values`() {
-        val agent = agent()
-        givenRelations(relation())
-        givenMetaAgents(agent)
-        givenControlObjectsByGuid()
-        givenNsiValues(
-            nsiValue(AI_AGENT_STATUS_DIRECTORY, "ACTIVE", name = "Действует", isActive = false),
-            nsiValue(CRITICALITY_DIRECTORY, "HIGH", name = "Высокая", isActive = true)
-        )
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.agentStatusName).isNull()
-        assertThat(data.criticalityName).isEqualTo("Высокая")
-        assertThat(data.controlStatusName).isNull()
-    }
-
-    @Test
-    fun `should not request nsi values when agent has no coded attributes`() {
-        val agent = agent(status = null, criticality = null)
-        givenRelations(relation())
-        givenMetaAgents(agent)
-        givenControlObjectsByGuid(controlObject(status = null))
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.controlGuid).isEqualTo(CONTROL_GUID)
-        assertThat(data.agentStatusName).isNull()
-        assertThat(data.criticalityName).isNull()
-        assertThat(data.controlStatusName).isNull()
-        verify(exactly = 0) { metaNsiValueRepository.findAllById(any()) }
-    }
-
-    @Test
-    fun `should treat json null process as empty`() {
-        val agent = agent(process = mapper.readTree("null"))
-        givenRelations(relation())
-        givenMetaAgents(agent)
-        givenControlObjectsByGuid(controlObject())
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.process).isNull()
-    }
-
-    @Test
-    fun `should keep local ci when neither agent nor control object exists`() {
-        givenRelations(relation(metaAgentGuid = null, ciSolution = CI_SOLUTION))
-        givenControlObjectsByGuid()
-        givenLocalControlObjects()
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.guid).isNull()
-        assertThat(data.ci).isEqualTo(CI_SOLUTION)
-        assertThat(data.agentCi).isNull()
-        assertThat(data.agentStatus).isNull()
-        assertThat(data.controlGuid).isNull()
-    }
-
-    @Test
-    fun `should resolve control object by unique service desk id for local relation`() {
-        val controlObject = controlObject()
-        givenRelations(relation(metaAgentGuid = null, ciSolution = CI_SOLUTION))
-        givenControlObjectsByGuid()
-        givenLocalControlObjects(controlObject)
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.controlGuid).isEqualTo(CONTROL_GUID)
-        assertThat(data.controlName).isEqualTo("EDAS-система")
-        verify(exactly = 1) { metaControlObjectStateRepository.findAllByServiceDeskIdIn(setOf(CI_SOLUTION)) }
-    }
-
-    @Test
-    fun `should not resolve control object when service desk id is ambiguous`() {
-        givenRelations(relation(metaAgentGuid = null, ciSolution = CI_SOLUTION))
-        givenControlObjectsByGuid()
-        givenLocalControlObjects(
-            controlObject(guid = CONTROL_GUID),
-            controlObject(guid = SECOND_AGENT_GUID)
-        )
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.controlGuid).isNull()
-        assertThat(data.controlName).isNull()
-    }
-
-    @Test
-    fun `should not resolve control object by service desk id for meta bound relation`() {
-        givenRelations(relation(syncStatus = InitiativeMetaAiObjectSyncStatus.PARTIAL))
-        givenMetaAgents(agent(moduleControlObjectId = null))
-        givenLocalControlObjects(controlObject())
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.controlGuid).isNull()
-        verify(exactly = 0) { metaControlObjectStateRepository.findAllByServiceDeskIdIn(any()) }
-    }
-
-    @Test
-    fun `should not resolve control object when meta agent is missing`() {
-        givenRelations(relation())
-        givenMetaAgents()
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.agentCi).isNull()
-        assertThat(data.controlGuid).isNull()
-        verify(exactly = 0) { metaControlObjectStateRepository.findAllByServiceDeskIdIn(any()) }
-    }
-
-    @Test
-    fun `should load meta agents and control objects in batches for requested active relations only`() {
-        val otherInitiativeId = 20L
-        givenRelations(
-            relation(),
-            relation(id = 513L, metaAgentGuid = SECOND_AGENT_GUID),
-            relation(id = 514L, initiative = initiative(otherInitiativeId), metaAgentGuid = null),
-            relation(id = 515L, metaAgentGuid = null).apply { isActive = false }
-        )
-        givenMetaAgents(agent(), agent(guid = SECOND_AGENT_GUID))
-        givenControlObjectsByGuid(controlObject())
-
-        val snapshot = service.captureVisibleState(setOf(INITIATIVE_ID))
-
-        assertThat(snapshot.keys).containsExactlyInAnyOrder(OBJECT_ID, 513L)
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.findActiveByInitiativeIds(setOf(INITIATIVE_ID)) }
-        verify(exactly = 1) { metaAiAgentStateRepository.findAllById(setOf(AGENT_GUID, SECOND_AGENT_GUID)) }
-        verify(exactly = 1) { metaControlObjectStateRepository.findAllById(setOf(CONTROL_GUID)) }
-        verify(exactly = 0) { metaControlObjectStateRepository.findAllByServiceDeskIdIn(any()) }
-        verify(exactly = 1) {
-            metaNsiValueRepository.findAllById(setOf(
-                MetaNsiValueId(AI_AGENT_STATUS_DIRECTORY, "ACTIVE"),
-                MetaNsiValueId(CRITICALITY_DIRECTORY, "HIGH"),
-                MetaNsiValueId(CONTROL_OBJECT_STATUS_DIRECTORY, "OPERATION")
-            ))
-        }
-    }
-
-    @Test
-    fun `should resolve same nsi value independently in different directories`() {
-        givenRelations(relation())
-        givenMetaAgents(agent(status = "SHARED", criticality = "SHARED"))
-        givenControlObjectsByGuid(controlObject(status = "SHARED"))
-        givenNsiValues(
-            nsiValue(AI_AGENT_STATUS_DIRECTORY, "SHARED", "Статус агента"),
-            nsiValue(CRITICALITY_DIRECTORY, "SHARED", "Критичность"),
-            nsiValue(CONTROL_OBJECT_STATUS_DIRECTORY, "SHARED", "Статус ОУ")
-        )
-
-        val data = service.captureVisibleState(setOf(INITIATIVE_ID)).getValue(OBJECT_ID).data
-
-        assertThat(data.agentStatusName).isEqualTo("Статус агента")
-        assertThat(data.criticalityName).isEqualTo("Критичность")
-        assertThat(data.controlStatusName).isEqualTo("Статус ОУ")
-    }
-
-    // ==================== запись событий синхронизации META ====================
-
-    @Test
-    fun `should not write history when visible state is not changed`() {
-        val linkedObject = relation().apply { lastSyncAt = PREVIOUS_SYNC_AT }
-        givenRelations(linkedObject)
-        givenMetaAgents(agent())
-        givenControlObjectsByGuid(controlObject())
-        val before = service.captureVisibleState(setOf(INITIATIVE_ID))
-        assertThat(before.keys).containsExactly(OBJECT_ID)
-
-        val created = service.writeMetaSyncEvents(before, setOf(INITIATIVE_ID))
-
-        assertThat(created).isZero()
-        assertThat(linkedObject.lastSyncAt).isEqualTo(PREVIOUS_SYNC_AT)
-        verify(exactly = 0) { historyRepository.save(any()) }
-        verify(exactly = 0) { initiativeMetaAiObjectRepository.findAllById(any()) }
-        verify(exactly = 0) { aiAgentRepository.findById(any()) }
-    }
-
-    @Test
-    fun `should ignore technical changes to source version timestamps and raw payload`() {
-        val linkedObject = relation().apply { lastSyncAt = PREVIOUS_SYNC_AT }
-        val metaAgent = agent()
-        val controlObject = controlObject()
-        val nsi = nsiValue(AI_AGENT_STATUS_DIRECTORY, "ACTIVE", "Действует")
-        givenRelations(linkedObject)
-        givenMetaAgents(metaAgent)
-        givenControlObjectsByGuid(controlObject)
-        givenNsiValues(nsi)
-        val before = service.captureVisibleState(setOf(INITIATIVE_ID))
-
-        metaAgent.sourceChangedAt = PILOT_DATE.plusDays(1)
-        metaAgent.receivedAt = PILOT_DATE.plusDays(2)
-        metaAgent.rawPayload = mapper.readTree("{\"technical\":true}")
-        controlObject.dateLastChange = PILOT_DATE.plusDays(1)
-        controlObject.receivedAt = PILOT_DATE.plusDays(2)
-        controlObject.rawPayload = mapper.readTree("{\"technical\":true}")
-        nsi.sourceChangedAt = PILOT_DATE.plusDays(1)
-        nsi.updatedAt = PILOT_DATE.plusDays(2)
-
-        val created = service.writeMetaSyncEvents(before, setOf(INITIATIVE_ID))
-
-        assertThat(created).isZero()
-        assertThat(linkedObject.lastSyncAt).isEqualTo(PREVIOUS_SYNC_AT)
-        verify(exactly = 0) { historyRepository.save(any()) }
-        verify(exactly = 0) { initiativeMetaAiObjectRepository.findAllById(any()) }
-    }
-
-    @Test
-    fun `should write one meta sync event for changed initiative`() {
-        val linkedObject = relation(name = "Старое имя")
-        givenRelations(linkedObject)
-        givenMetaAgents(agent())
-        givenControlObjectsByGuid(controlObject())
-        val before = service.captureVisibleState(setOf(INITIATIVE_ID))
-        val events = captureHistoryEvents()
-
-        linkedObject.name = "Новое имя"
-        val created = service.writeMetaSyncEvents(before, setOf(INITIATIVE_ID))
-
-        // Исходный снимок не должен измениться вместе с JPA-сущностью.
-        assertThat(before.getValue(OBJECT_ID).data.name).isEqualTo("Старое имя")
-        assertThat(created).isEqualTo(1)
-        assertMetaSyncEvent(events.single(), INITIATIVE_ID, 1)
-        assertThat(linkedObject.lastSyncAt).isNotNull()
-        verify(exactly = 1) { historyRepository.save(any()) }
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.findAllById(setOf(OBJECT_ID)) }
-    }
-
-    @Test
-    fun `should count created and disappeared objects as changed`() {
-        val removedObject = relation(id = 777L)
-        givenRelations(removedObject)
-        givenMetaAgents(agent())
-        givenControlObjectsByGuid(controlObject())
-        val before = service.captureVisibleState(setOf(INITIATIVE_ID))
-        val newObject = relation()
-        removedObject.isActive = false
-        givenRelations(removedObject, newObject)
-        val events = captureHistoryEvents()
-
-        val created = service.writeMetaSyncEvents(before, setOf(INITIATIVE_ID))
-
-        assertThat(created).isEqualTo(1)
-        assertMetaSyncEvent(events.single(), INITIATIVE_ID, 2)
-        assertThat(newObject.lastSyncAt).isNotNull()
-        assertThat(removedObject.lastSyncAt).isNull()
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.findAllById(setOf(OBJECT_ID)) }
-    }
-
-    @Test
-    fun `should register changed object under previous and current initiative on transfer`() {
-        val previousInitiativeId = 20L
-        val affectedInitiativeIds = setOf(previousInitiativeId, INITIATIVE_ID)
-        givenInitiatives(previousInitiativeId, INITIATIVE_ID)
-        givenRelations(relation(initiative = initiative(previousInitiativeId)))
-        givenMetaAgents(agent())
-        givenControlObjectsByGuid(controlObject())
-        val before = service.captureVisibleState(affectedInitiativeIds)
-        givenRelations(relation(initiative = initiative(INITIATIVE_ID)))
-        val events = captureHistoryEvents()
-
-        val created = service.writeMetaSyncEvents(before, affectedInitiativeIds)
-
-        assertThat(created).isEqualTo(2)
-        assertThat(events).hasSize(2)
-        assertMetaSyncEvent(events.single { it.initiative?.id == previousInitiativeId }, previousInitiativeId, 1)
-        assertMetaSyncEvent(events.single { it.initiative?.id == INITIATIVE_ID }, INITIATIVE_ID, 1)
-        verify(exactly = 2) { historyRepository.save(any()) }
-    }
-
-    @Test
-    fun `should write history in both initiatives when transfer creates a new relation id`() {
-        val previousInitiativeId = 20L
-        val affectedInitiativeIds = setOf(previousInitiativeId, INITIATIVE_ID)
-        val previousObject = relation(id = 777L, initiative = initiative(previousInitiativeId))
-        givenInitiatives(previousInitiativeId, INITIATIVE_ID)
-        givenRelations(previousObject)
-        givenMetaAgents(agent())
-        givenControlObjectsByGuid(controlObject())
-        val before = service.captureVisibleState(affectedInitiativeIds)
-        previousObject.isActive = false
-        givenRelations(previousObject, relation())
-        val events = captureHistoryEvents()
-
-        val created = service.writeMetaSyncEvents(before, affectedInitiativeIds)
-
-        assertThat(created).isEqualTo(2)
-        assertThat(events).hasSize(2)
-        assertMetaSyncEvent(events.single { it.initiative?.id == previousInitiativeId }, previousInitiativeId, 1)
-        assertMetaSyncEvent(events.single { it.initiative?.id == INITIATIVE_ID }, INITIATIVE_ID, 1)
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.findAllById(setOf(OBJECT_ID)) }
-    }
-
-    @Test
-    fun `should count each changed object only once and exclude unchanged objects`() {
-        val changedObject = relation(name = "Старое имя")
-        val untouchedObject = relation(id = 513L, metaAgentGuid = SECOND_AGENT_GUID)
-        val metaAgent = agent()
-        givenRelations(changedObject, untouchedObject)
-        givenMetaAgents(metaAgent, agent(guid = SECOND_AGENT_GUID))
-        givenControlObjectsByGuid(controlObject())
-        val before = service.captureVisibleState(setOf(INITIATIVE_ID))
-        val events = captureHistoryEvents()
-
-        changedObject.name = "Новое имя"
-        changedObject.gigausage = "GIGAUSAGE-2"
-        metaAgent.description = "Новое описание"
-        val created = service.writeMetaSyncEvents(before, setOf(INITIATIVE_ID))
-
-        assertThat(created).isEqualTo(1)
-        assertMetaSyncEvent(events.single(), INITIATIVE_ID, 1)
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.findAllById(setOf(OBJECT_ID)) }
-        assertThat(untouchedObject.lastSyncAt).isNull()
-    }
-
-    @Test
-    fun `should aggregate multiple changed objects into one event per initiative`() {
-        val firstObject = relation()
-        val secondObject = relation(id = 513L, metaAgentGuid = SECOND_AGENT_GUID)
-        val controlObject = controlObject()
-        givenRelations(firstObject, secondObject)
-        givenMetaAgents(agent(), agent(guid = SECOND_AGENT_GUID))
-        givenControlObjectsByGuid(controlObject)
-        val before = service.captureVisibleState(setOf(INITIATIVE_ID))
-        val events = captureHistoryEvents()
-
-        controlObject.releaseNameProduction = "Release 3.0"
-        val created = service.writeMetaSyncEvents(before, setOf(INITIATIVE_ID))
-
-        assertThat(created).isEqualTo(1)
-        assertMetaSyncEvent(events.single(), INITIATIVE_ID, 2)
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.findAllById(setOf(OBJECT_ID, 513L)) }
-        assertThat(firstObject.lastSyncAt).isNotNull()
-        assertThat(secondObject.lastSyncAt).isNotNull()
-    }
-
-    @Test
-    fun `should update last sync time only for changed active meta bound objects`() {
-        val changedObject = relation(name = "Старое имя").apply { lastSyncAt = PREVIOUS_SYNC_AT }
-        val untouchedObject = relation(id = 513L, metaAgentGuid = SECOND_AGENT_GUID)
-            .apply { lastSyncAt = PREVIOUS_SYNC_AT }
-        val localObject = relation(id = 514L, metaAgentGuid = null, ciSolution = "CI-LOCAL")
-        val inactiveObject = relation(id = 515L, metaAgentGuid = null, ciSolution = "CI-INACTIVE")
-            .apply { isActive = false }
-        givenRelations(changedObject, untouchedObject, localObject, inactiveObject)
-        givenMetaAgents(agent(), agent(guid = SECOND_AGENT_GUID))
-        givenControlObjectsByGuid(controlObject())
-        val before = service.captureVisibleState(setOf(INITIATIVE_ID))
-        val events = captureHistoryEvents()
-
-        changedObject.name = "Новое имя"
-        localObject.name = "Новое имя локального объекта"
-        inactiveObject.name = "Изменение неактивной строки"
-        val startedAt = OffsetDateTime.now(ZoneOffset.UTC).toInstant()
-        val created = service.writeMetaSyncEvents(before, setOf(INITIATIVE_ID))
-        val finishedAt = OffsetDateTime.now(ZoneOffset.UTC).toInstant()
-
-        assertThat(created).isEqualTo(1)
-        assertMetaSyncEvent(events.single(), INITIATIVE_ID, 2)
-        assertThat(requireNotNull(changedObject.lastSyncAt).toInstant())
-            .isAfterOrEqualTo(startedAt)
-            .isBeforeOrEqualTo(finishedAt)
-        assertThat(untouchedObject.lastSyncAt).isEqualTo(PREVIOUS_SYNC_AT)
-        assertThat(localObject.lastSyncAt).isNull()
-        assertThat(inactiveObject.lastSyncAt).isNull()
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.findAllById(setOf(OBJECT_ID, 514L)) }
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.findAllById(any()) }
-    }
-
-    @Test
-    fun `should not touch last sync time of unchanged object when another relation disappears`() {
-        val retainedObject = relation().apply { lastSyncAt = PREVIOUS_SYNC_AT }
-        val removedObject = relation(id = 777L, metaAgentGuid = SECOND_AGENT_GUID)
-            .apply { lastSyncAt = PREVIOUS_SYNC_AT }
-        givenRelations(retainedObject, removedObject)
-        givenMetaAgents(agent(), agent(guid = SECOND_AGENT_GUID))
-        givenControlObjectsByGuid(controlObject())
-        val before = service.captureVisibleState(setOf(INITIATIVE_ID))
-        val events = captureHistoryEvents()
-
-        removedObject.isActive = false
-        val created = service.writeMetaSyncEvents(before, setOf(INITIATIVE_ID))
-
-        assertThat(created).isEqualTo(1)
-        assertMetaSyncEvent(events.single(), INITIATIVE_ID, 1)
-        assertThat(retainedObject.lastSyncAt).isEqualTo(PREVIOUS_SYNC_AT)
-        assertThat(removedObject.lastSyncAt).isEqualTo(PREVIOUS_SYNC_AT)
-        verify(exactly = 0) { initiativeMetaAiObjectRepository.findAllById(any()) }
-        verify(exactly = 1) { historyRepository.save(any()) }
-    }
-
-    @Test
-    fun `should write history when only nsi display name appears changes or disappears`() {
-        val linkedObject = relation()
-        val metaAgent = agent()
-        givenRelations(linkedObject)
-        givenMetaAgents(metaAgent)
-        givenControlObjectsByGuid(controlObject())
-        val initiativeIds = setOf(INITIATIVE_ID)
-        val events = captureHistoryEvents()
-
-        val beforeArrival = service.captureVisibleState(initiativeIds)
-        assertThat(beforeArrival.getValue(OBJECT_ID).data.agentStatusName).isNull()
-        val status = nsiValue(AI_AGENT_STATUS_DIRECTORY, "ACTIVE", "Действует")
-        givenNsiValues(status)
-        assertThat(service.writeMetaSyncEvents(beforeArrival, initiativeIds)).isEqualTo(1)
-
-        val beforeRename = service.captureVisibleState(initiativeIds)
-        assertThat(beforeRename.getValue(OBJECT_ID).data.agentStatusName).isEqualTo("Действует")
-        status.name = "Активен"
-        assertThat(service.writeMetaSyncEvents(beforeRename, initiativeIds)).isEqualTo(1)
-        assertThat(beforeRename.getValue(OBJECT_ID).data.agentStatusName).isEqualTo("Действует")
-
-        val beforeDeletion = service.captureVisibleState(initiativeIds)
-        assertThat(beforeDeletion.getValue(OBJECT_ID).data.agentStatusName).isEqualTo("Активен")
-        status.isActive = false
-        assertThat(service.writeMetaSyncEvents(beforeDeletion, initiativeIds)).isEqualTo(1)
-
-        val afterDeletion = service.captureVisibleState(initiativeIds).getValue(OBJECT_ID).data
-        assertThat(afterDeletion.agentStatus).isEqualTo("ACTIVE")
-        assertThat(afterDeletion.agentStatusName).isNull()
-        assertThat(events).hasSize(3)
-        events.forEach { assertMetaSyncEvent(it, INITIATIVE_ID, 1) }
-        assertThat(linkedObject.lastSyncAt).isNotNull()
-    }
-
-    @Test
-    fun `should write history when edas data appears for standalone local ci`() {
-        val localObject = relation(metaAgentGuid = null)
-        givenRelations(localObject)
-        val initiativeIds = setOf(INITIATIVE_ID)
-        val before = service.captureVisibleState(initiativeIds)
-        assertThat(before.getValue(OBJECT_ID).data.controlGuid).isNull()
-        givenLocalControlObjects(controlObject())
-        val events = captureHistoryEvents()
-
-        val created = service.writeMetaSyncEvents(before, initiativeIds)
-
-        assertThat(created).isEqualTo(1)
-        assertMetaSyncEvent(events.single(), INITIATIVE_ID, 1)
-        assertThat(localObject.lastSyncAt).isNull()
-        assertThat(service.captureVisibleState(initiativeIds).getValue(OBJECT_ID).data.controlGuid)
-            .isEqualTo(CONTROL_GUID)
-    }
-
-    @Test
-    fun `should not write history for equivalent edas dates with another offset`() {
-        val controlObject = controlObject()
-        givenRelations(relation())
-        givenMetaAgents(agent())
-        givenControlObjectsByGuid(controlObject)
-        val initiativeIds = setOf(INITIATIVE_ID)
-        val before = service.captureVisibleState(initiativeIds)
-
-        controlObject.releasedInPilotOperationDate = PILOT_DATE.withOffsetSameInstant(ZoneOffset.ofHours(3))
-        controlObject.releasedInProductionOperationDate = PRODUCTION_DATE.withOffsetSameInstant(ZoneOffset.ofHours(-4))
-        val created = service.writeMetaSyncEvents(before, initiativeIds)
-
-        assertThat(created).isZero()
-        verify(exactly = 0) { historyRepository.save(any()) }
-        verify(exactly = 0) { initiativeMetaAiObjectRepository.findAllById(any()) }
-    }
-
-    @Test
-    fun `should write events for every changed initiative`() {
-        val secondInitiativeId = 20L
-        val unaffectedInitiativeId = 30L
-        val firstObject = relation()
-        val secondObject = relation(id = 513L, initiative = initiative(secondInitiativeId), metaAgentGuid = SECOND_AGENT_GUID)
-        val unaffectedObject = relation(id = 514L, initiative = initiative(unaffectedInitiativeId), metaAgentGuid = null)
-        givenInitiatives(INITIATIVE_ID, secondInitiativeId, unaffectedInitiativeId)
-        givenRelations(firstObject, secondObject, unaffectedObject)
-        givenMetaAgents(agent(), agent(guid = SECOND_AGENT_GUID))
-        givenControlObjectsByGuid(controlObject())
-        val initiativeIds = setOf(INITIATIVE_ID, secondInitiativeId, unaffectedInitiativeId)
-        val before = service.captureVisibleState(initiativeIds)
-        val events = captureHistoryEvents()
-
-        firstObject.name = "Новое имя первого объекта"
-        secondObject.name = "Новое имя второго объекта"
-        val created = service.writeMetaSyncEvents(before, initiativeIds)
-
-        assertThat(created).isEqualTo(2)
-        assertThat(events).hasSize(2)
-        assertMetaSyncEvent(events.single { it.initiative?.id == INITIATIVE_ID }, INITIATIVE_ID, 1)
-        assertMetaSyncEvent(events.single { it.initiative?.id == secondInitiativeId }, secondInitiativeId, 1)
-        verify(exactly = 0) { aiAgentRepository.findById(unaffectedInitiativeId) }
-    }
-
-    // ==================== запись ручного события ====================
-
-    @ParameterizedTest
-    @CsvSource("0", "-1")
-    fun `should not write manual event for nonpositive changed objects count`(changedObjectsCount: Int) {
-        service.writeManualEvent(INITIATIVE_ID, changedObjectsCount, "42")
-
-        verify(exactly = 0) { historyRepository.save(any()) }
-        verify(exactly = 0) { aiAgentRepository.findById(any()) }
-    }
-
-    @Test
-    fun `should write manual event with editor user`() {
-        val historySlot = slot<InitiativeAiObjectHistoryEntity>()
-        every { historyRepository.save(capture(historySlot)) } answers { firstArg() }
-
-        service.writeManualEvent(INITIATIVE_ID, 3, "42")
-
-        val event = historySlot.captured
-        assertThat(event.initiative?.id).isEqualTo(INITIATIVE_ID)
-        assertThat(event.eventType).isEqualTo(InitiativeAiObjectEventType.MANUAL)
-        assertThat(event.changedObjectsCount).isEqualTo(3)
-        assertThat(event.createdBy).isEqualTo("42")
-        assertThat(event.createdByName).isNull()
-        assertThat(event.fileUploadId).isNull()
-        verify(exactly = 1) { historyRepository.save(any()) }
-    }
-
-    @Test
-    fun `should fail when initiative of manual event is absent`() {
-        every { aiAgentRepository.findById(INITIATIVE_ID) } returns Optional.empty()
-
-        assertThrows<NoSuchElementException> {
-            service.writeManualEvent(INITIATIVE_ID, 1, "42")
-        }
-
-        verify(exactly = 0) { historyRepository.save(any()) }
-    }
-
-    // ==================== область изменений справочников НСИ ====================
-
-    @ParameterizedTest(name = "directory = {0}")
-    @CsvSource(
-        AI_AGENT_STATUS_DIRECTORY,
-        CRITICALITY_DIRECTORY,
-        CONTROL_OBJECT_STATUS_DIRECTORY
+        },
+        InitiativeAiObjectEventType.META_SYNC.name, CROSSGOAL_KEY, SECOND_KEY, UNKNOWN_KEY,
     )
-    fun `should resolve initiative ids affected by supported nsi directory`(directory: String) {
-        every {
-            initiativeMetaAiObjectRepository.findActiveInitiativeIdsByNsiValue(directory, "VALUE")
-        } returns listOf(INITIATIVE_ID, 20L, INITIATIVE_ID)
 
-        val affected = service.affectedByNsi(directory, "VALUE")
+    /** Возвращает события автоматической синхронизации тестовой инициативы. */
+    private fun historyEvents(): List<HistoryEventRow> =
+        testMetaSyncEvents().filter { it.initiativeId == initiativeId }
 
-        assertThat(affected).containsExactlyInAnyOrder(INITIATIVE_ID, 20L)
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.flush() }
-        verify(exactly = 1) { initiativeMetaAiObjectRepository.findActiveInitiativeIdsByNsiValue(directory, "VALUE") }
-        verifyOrder {
-            initiativeMetaAiObjectRepository.flush()
-            initiativeMetaAiObjectRepository.findActiveInitiativeIdsByNsiValue(directory, "VALUE")
-        }
-    }
-
-    @Test
-    fun `should return empty set for unsupported nsi directory without query`() {
-        val affected = service.affectedByNsi("unknown_directory", "VALUE")
-
-        assertThat(affected).isEmpty()
-        verify(exactly = 0) { initiativeMetaAiObjectRepository.flush() }
-        verify(exactly = 0) { initiativeMetaAiObjectRepository.findActiveInitiativeIdsByNsiValue(any(), any()) }
-    }
-
-    // ==================== вспомогательные методы ====================
-
-    private fun givenHistory(vararg events: InitiativeAiObjectHistoryEntity) {
-        every { historyRepository.findByInitiativeId(eq(INITIATIVE_ID), any()) } returns
-                PageImpl(events.toList())
-    }
-
-    /** Имитирует выборку JPA по инициативам и повторную загрузку связей по их ID. */
-    private fun givenRelations(vararg relations: InitiativeMetaAiObjectEntity) {
-        every { initiativeMetaAiObjectRepository.findActiveByInitiativeIds(any()) } answers {
-            val initiativeIds = firstArg<Collection<Long>>().toSet()
-            relations.filter { it.isActive && it.initiative?.id in initiativeIds }
-        }
-        every { initiativeMetaAiObjectRepository.findAllById(any()) } answers {
-            val objectIds = firstArg<Iterable<Long>>().toSet()
-            relations.filter { it.id in objectIds }
-        }
-    }
-
-    /** Возвращает только запрошенные состояния META, а не все подготовленные записи. */
-    private fun givenMetaAgents(vararg agents: MetaAiAgentStateEntity) {
-        every { metaAiAgentStateRepository.findAllById(any()) } answers {
-            val guids = firstArg<Iterable<UUID>>().toSet()
-            agents.filter { it.metaAgentGuid in guids }
-        }
-    }
-
-    /** Имитирует пакетное чтение EDAS по GUID. */
-    private fun givenControlObjectsByGuid(vararg controlObjects: MetaControlObjectStateEntity) {
-        every { metaControlObjectStateRepository.findAllById(any()) } answers {
-            val guids = firstArg<Iterable<UUID>>().toSet()
-            controlObjects.filter { it.guid in guids }
-        }
-    }
-
-    /** Имитирует чтение EDAS по КЭ самостоятельных локальных строк. */
-    private fun givenLocalControlObjects(vararg controlObjects: MetaControlObjectStateEntity) {
-        every { metaControlObjectStateRepository.findAllByServiceDeskIdIn(any()) } answers {
-            val ciSolutions = firstArg<Collection<String>>().toSet()
-            controlObjects.filter { it.serviceDeskId in ciSolutions }
-        }
-    }
-
-    /** Имитирует чтение НСИ по составным ключам directory + value. */
-    private fun givenNsiValues(vararg values: MetaNsiValueEntity) {
-        every { metaNsiValueRepository.findAllById(any()) } answers {
-            val ids = firstArg<Iterable<MetaNsiValueId>>().toSet()
-            values.filter { it.id in ids }
-        }
-    }
-
-    /** Настраивает только существующие инициативы, независимо от ID связанных объектов. */
-    private fun givenInitiatives(vararg initiativeIds: Long) {
-        initiativeIds.forEach { initiativeId ->
-            every { aiAgentRepository.findById(initiativeId) } returns Optional.of(initiative(initiativeId))
-        }
-    }
-
-    /** Собирает все сохранённые события без подмены вычисленного количества изменений. */
-    private fun captureHistoryEvents(): MutableList<InitiativeAiObjectHistoryEntity> {
-        val events = mutableListOf<InitiativeAiObjectHistoryEntity>()
-        every { historyRepository.save(capture(events)) } answers { firstArg() }
-        return events
-    }
-
-    /** Проверяет обязательные поля автоматически сформированного события истории. */
-    private fun assertMetaSyncEvent(
-        event: InitiativeAiObjectHistoryEntity,
-        initiativeId: Long,
-        changedObjectsCount: Int
-    ) {
-        assertThat(event.initiative?.id).isEqualTo(initiativeId)
-        assertThat(event.eventType).isEqualTo(InitiativeAiObjectEventType.META_SYNC)
-        assertThat(event.changedObjectsCount).isEqualTo(changedObjectsCount)
-        assertThat(event.createdBy).isNull()
-        assertThat(event.createdByName).isNull()
-        assertThat(event.fileUploadId).isNull()
-    }
-
-    /** Подготавливает агентную связь, EDAS и три используемые расшифровки НСИ. */
-    private fun givenMetaBoundSnapshot() {
-        givenRelations(relation())
-        givenMetaAgents(agent())
-        givenControlObjectsByGuid(controlObject())
-        givenNsiValues(
-            nsiValue(AI_AGENT_STATUS_DIRECTORY, "ACTIVE", "Действует"),
-            nsiValue(CRITICALITY_DIRECTORY, "HIGH", "Высокая"),
-            nsiValue(CONTROL_OBJECT_STATUS_DIRECTORY, "OPERATION", "В эксплуатации")
-        )
-    }
-
-    private fun history(
-        id: Long,
-        changedObjectsCount: Int = 1,
-        createdAt: LocalDateTime = EVENT_AT,
-        createdBy: String? = null,
-        createdByName: String? = null,
-        eventType: InitiativeAiObjectEventType = InitiativeAiObjectEventType.FILE_IMPORT
-    ): InitiativeAiObjectHistoryEntity =
-        InitiativeAiObjectHistoryEntity(
-            changedObjectsCount = changedObjectsCount,
-            eventType = eventType,
-            createdBy = createdBy,
-            createdByName = createdByName,
-            createdAt = createdAt
-        ).apply { this.id = id }
-
-    private fun relation(
-        id: Long = OBJECT_ID,
-        initiative: AIAgentEntity? = initiative(INITIATIVE_ID),
-        metaAgentGuid: UUID? = AGENT_GUID,
-        ciSolution: String? = CI_SOLUTION,
-        name: String? = if (metaAgentGuid == null) null else "Ассистент кассовых операций",
-        syncStatus: InitiativeMetaAiObjectSyncStatus = if (metaAgentGuid == null) {
-            InitiativeMetaAiObjectSyncStatus.PENDING_SYNC
-        } else {
-            InitiativeMetaAiObjectSyncStatus.SYNCED
-        }
-    ): InitiativeMetaAiObjectEntity =
-        InitiativeMetaAiObjectEntity(
-            initiative = initiative,
-            crossgoal = metaAgentGuid?.let { "CROSSGOAL-1" },
-            name = name,
-            isAgent = metaAgentGuid?.let { true },
-            gigausage = metaAgentGuid?.let { "GIGAUSAGE-1" },
-            metaLink = metaAgentGuid?.let { "https://meta.sber.ru/objects/$id" },
-            ciSolution = ciSolution,
-            source = if (metaAgentGuid == null) InitiativeMetaAiObjectSource.MANUAL else InitiativeMetaAiObjectSource.META_SYNC,
-            isActive = true,
-            metaAgentGuid = metaAgentGuid,
-            syncStatus = syncStatus
-        ).apply { this.id = id }
-
-    private fun agent(
-        guid: UUID = AGENT_GUID,
-        status: String? = "ACTIVE",
-        criticality: String? = "HIGH",
-        moduleControlObjectId: UUID? = CONTROL_GUID,
-        process: JsonNode? = mapper.readTree("[\"$PROCESS_GUID\"]")
-    ): MetaAiAgentStateEntity =
-        MetaAiAgentStateEntity(
-            metaAgentGuid = guid,
-            sourceChangedAt = PILOT_DATE,
-            receivedAt = PILOT_DATE,
-            rawPayload = mapper.readTree("{}"),
-            ci = "AGENT-CI-1",
-            description = "Описание агента",
-            status = status,
-            crossgoal = "CROSSGOAL-1",
-            criticality = criticality,
-            maturity = 4,
-            processAbsent = false,
-            process = process,
-            cafoLinkId = CAFO_GUID,
-            moduleControlObjectId = moduleControlObjectId
-        )
-
-    private fun controlObject(
-        guid: UUID = CONTROL_GUID,
-        shortName: String? = "EDAS-система",
-        fullName: String? = "Полное наименование системы",
-        status: String? = "OPERATION",
-        releaseNameProduction: String? = "Release 2.0",
-        releaseUrlProduction: String? = "https://release/2.0",
-        releaseNameTrial: String? = "Trial 1.0",
-        releaseUrlTrial: String? = "https://release/trial"
-    ): MetaControlObjectStateEntity =
-        MetaControlObjectStateEntity(
-            guid = guid,
-            dateLastChange = PILOT_DATE,
-            receivedAt = PILOT_DATE,
-            rawPayload = mapper.readTree("{}"),
-            shortName = shortName,
-            fullName = fullName,
-            serviceDeskId = CI_SOLUTION,
-            status = status,
-            releasedInPilotOperationDate = PILOT_DATE,
-            releasedInProductionOperationDate = PRODUCTION_DATE,
-            releaseNameProduction = releaseNameProduction,
-            releaseUrlProduction = releaseUrlProduction,
-            releaseNameTrial = releaseNameTrial,
-            releaseUrlTrial = releaseUrlTrial
-        )
-
-    private fun nsiValue(
-        directory: String,
-        value: String,
-        name: String?,
-        isActive: Boolean = true
-    ): MetaNsiValueEntity =
-        MetaNsiValueEntity(
-            id = MetaNsiValueId(directory = directory, value = value),
-            isActive = isActive,
-            updatedAt = PILOT_DATE,
-            name = name
-        )
-
-    private fun initiative(id: Long = INITIATIVE_ID, disabled: Boolean? = false): AIAgentEntity =
-        AIAgentEntity(disabled = disabled).apply { this.id = id }
-
-    private fun user(
-        id: Long,
-        lastName: String? = null,
-        firstName: String? = null,
-        patronymic: String? = null
-    ) = UserAccountDto(
-        id = id,
-        lastName = lastName,
-        firstName = firstName,
-        patronymic = patronymic,
-        secondFactorAuth = ""
+    /**
+     * Разрешает человекочитаемое значение справочника
+     * по сохранённым идентификаторам.
+     */
+    private fun resolveNsiName(directory: String, value: String): String? = jdbcTemplate.queryForObject(
+        """
+        select name
+        from meta_nsi_value
+        where directory = ? and value = ? and is_active = true
+        """.trimIndent(),
+        String::class.java,
+        directory,
+        value,
     )
+
+    /**
+     * Читает JSON-сообщение из classpath тестовых ресурсов.
+     */
+    private fun readJson(path: String): ObjectNode = ClassPathResource(path).inputStream.use { inputStream ->
+        val node = mapper.readTree(inputStream)
+        require(node is ObjectNode) { "Ожидается JSON-объект: $path" }
+        node
+    }
+
+    /**
+     * Удаляет только данные этого теста.
+     */
+    private fun cleanupTestData() {
+        executeSqlScript(CLEAR_META_DATA_SQL)
+    }
+
+    private data class NsiExpectation(val directory: String, val value: String, val name: String)
+
+    private data class ObjectRow(
+        val id: Long,
+        val source: InitiativeMetaAiObjectSource,
+        val syncStatus: InitiativeMetaAiObjectSyncStatus,
+        val metaAgentGuid: UUID?,
+        val crossgoal: String?,
+        val manualCiSolution: String?,
+        val ciSolution: String?,
+        val name: String?,
+        val isAgent: Boolean?,
+        val gigausage: String?,
+        val isActive: Boolean,
+        val lastSyncAt: OffsetDateTime?,
+    )
+
+    private data class HistoryEventRow(
+        val id: Long,
+        val initiativeId: Long,
+        val eventType: String,
+        val changedObjectsCount: Int,
+        val createdAt: LocalDateTime?,
+    )
+
+    private companion object {
+        const val CLEAR_META_DATA_SQL = "integration/sql/clearMetaIntegrationData.sql"
+        const val JSON_PATH = "integration/json/meta"
+
+        const val AI_AGENT_JSON = "$JSON_PATH/ai-agent.json"
+        const val EDAS_CONTROL_OBJECT_JSON = "$JSON_PATH/edas-control-object.json"
+        const val NSI_AGENT_STATUS_JSON = "$JSON_PATH/nsi-ai-agent-status.json"
+        const val NSI_CRITICALITY_JSON = "$JSON_PATH/nsi-criticality.json"
+        const val NSI_CONTROL_OBJECT_STATUS_JSON = "$JSON_PATH/nsi-control-object-status.json"
+
+        const val CROSSGOAL_KEY = "CROSSGOAL-12345"
+        const val SECOND_KEY = "CROSSGOAL-9234567"
+        const val SECOND_JIRA_ID = "9234567"
+        const val UNKNOWN_KEY = "CROSSGOAL-9234568"
+        const val CROSSGOAL_JIRA_ID = "12345"
+        const val CROSSGOAL_PROJECT = "crossgoal"
+        const val JIRA_INITIATIVE_TYPE = "initiative"
+        const val SIGMA_JIRA_URL_PREFIX = "https://atlassianstack.sigma.sbrf.ru/jirasilver/browse/"
+
+        const val MANUAL_CI_SOLUTION = "CI00000001"
+        const val MANUAL_INITIATIVE_NAME = "Инициатива ручного ведения"
+
+        const val AGENT_NUMBER = "AG-00000001"
+        const val AGENT_NAME = "Тестовый ИИ-агент META"
+        const val AGENT_DESCRIPTION = "Проверка автоматической синхронизации"
+        const val GIGAUSAGE_ID = "GIGAUSAGE-001"
+        const val AGENT_MATURITY = 500
+
+        const val EDAS_KAFKA_ID = 1001L
+        const val EDAS_CODE = "TEST-MODULE-001"
+        const val EDAS_SHORT_NAME = "Тестовый модуль EDAS"
+        const val EDAS_FULL_NAME = "Тестовый объект управления EDAS"
+        const val EDAS_RELEASE_NAME = "release-1"
+        const val EDAS_RELEASE_URL = "https://example.org/release-1"
+        const val ANALYSIS_STATUS_CODE = "analysis"
+
+        const val NSI_AGENT_STATUS_DIRECTORY = "ai_agent_status"
+        const val NSI_CRITICALITY_DIRECTORY = "as_criticality_type"
+        const val NSI_CONTROL_OBJECT_STATUS_DIRECTORY = "as_status_type"
+        const val AGENT_STATUS_NAME = "Проектирование"
+        const val CRITICALITY_NAME = "Mission Critical"
+        const val CONTROL_OBJECT_STATUS_NAME = "Промышленная эксплуатация"
+
+        val SECOND_AGENT_GUID = UUID.fromString("550e8400-e29b-41d4-a716-446655440005")
+        val META_AGENT_GUID = UUID.fromString("550e8400-e29b-41d4-a716-446655440001")
+        val CONTROL_OBJECT_GUID = UUID.fromString("550e8400-e29b-41d4-a716-446655440000")
+        val AGENT_STATUS_GUID = UUID.fromString("550e8400-e29b-41d4-a716-446655440002")
+        val CRITICALITY_GUID = UUID.fromString("550e8400-e29b-41d4-a716-446655440003")
+        val CONTROL_OBJECT_STATUS_GUID = UUID.fromString("550e8400-e29b-41d4-a716-446655440004")
+
+        /** Версия date_last_change / ct_modify из JSON-сообщений, приведённая к UTC. */
+        val SNAPSHOT_VERSION: OffsetDateTime =
+            OffsetDateTime.of(2026, 12, 4, 9, 0, 0, 0, ZoneOffset.UTC)
+
+        val NEXT_VERSION = SNAPSHOT_VERSION.plusMinutes(1)
+
+        val EDAS_PILOT_DATE: OffsetDateTime =
+            OffsetDateTime.of(2026, 10, 1, 10, 0, 0, 0, ZoneOffset.UTC)
+
+        val EDAS_PRODUCTION_DATE: OffsetDateTime =
+            OffsetDateTime.of(2026, 11, 1, 10, 0, 0, 0, ZoneOffset.UTC)
+
+        val EDAS_CREATE_DATE: OffsetDateTime =
+            OffsetDateTime.of(2026, 9, 1, 10, 0, 0, 0, ZoneOffset.UTC)
+    }
 }
-
-{
-  "guid": "550e8400-e29b-41d4-a716-446655440100",
-  "kafka_id": 9001,
-  "code": "MODULE-9001",
-  "service_desk_id": "CI00000901",
-  "short_name": "Тестовый модуль",
-  "full_name": "Тестовый объект управления EDAS",
-  "short_description": "Проверка синхронизации META",
-  "status": "550e8400-e29b-41d4-a716-446655440103",
-  "ai_technologies": true,
-  "is_reusable": false,
-  "released_in_pilot_operation_date": "2026-11-01T10:00:00Z",
-  "released_in_production_operation_date": "2026-12-01T10:00:00Z",
-  "release_name_trial": "release-1.0",
-  "release_url_trial": "https://example.com/releases/1.0",
-  "release_name_production": "release-2.0",
-  "release_url_production": "https://example.com/releases/2.0",
-  "date_create": "2026-11-01T09:00:00Z",
-  "date_last_change": "2026-12-14T09:00:00Z"
-}
-
-{
-  "id": "550e8400-e29b-41d4-a716-446655440101",
-  "ci": "AG-00000901",
-  "crossgoal": "CROSSGOAL-12345",
-  "name": "Тестовый ИИ-агент META",
-  "description": "Проверка автоматической синхронизации",
-  "is_agent": true,
-  "gigausage": "GIGAUSAGE-9001",
-  "status": "550e8400-e29b-41d4-a716-446655440102",
-  "criticality": "550e8400-e29b-41d4-a716-446655440104",
-  "maturity": 500,
-  "process_absent": false,
-  "process": [
-    "550e8400-e29b-41d4-a716-446655440105"
-  ],
-  "ekou": [100, 200],
-  "g1_llm_usage": true,
-  "g2_external_sources": true,
-  "g3_tools_select": true,
-  "g4_agent_cycle": true,
-  "g5_reproducibility": true,
-  "validation": true,
-  "risk_assessment": false,
-  "module_control_object_id": "550e8400-e29b-41d4-a716-446655440100",
-  "fp_control_object_id": null,
-  "date_last_change": "2026-12-14T09:00:00Z"
-}
-
-{
-  "directory": "ai_agent_status",
-  "ck_id": "550e8400-e29b-41d4-a716-446655440102",
-  "ck_parent": null,
-  "ck_code": "DESIGN",
-  "cv_name": "Проектирование",
-  "leaf": true,
-  "cl_active": true,
-  "cl_deleted": false,
-  "ct_create": "2026-12-01T10:00:00Z",
-  "ct_modify": "2026-12-14T09:00:00Z"
-}
-
-{
-  "directory": "as_status_type",
-  "ck_id": "550e8400-e29b-41d4-a716-446655440103",
-  "ck_parent": null,
-  "ck_code": "EXPLOIT",
-  "cv_name": "Промышленная эксплуатация",
-  "leaf": true,
-  "cl_active": true,
-  "cl_deleted": false,
-  "ct_create": "2026-12-01T10:00:00Z",
-  "ct_modify": "2026-12-14T09:00:00Z"
-}
-
-{
-  "directory": "as_criticality_type",
-  "ck_id": "550e8400-e29b-41d4-a716-446655440104",
-  "ck_parent": null,
-  "ck_code": "MISSION_CRITICAL",
-  "cv_name": "Mission Critical",
-  "leaf": true,
-  "cl_active": true,
-  "cl_deleted": false,
-  "ct_create": "2026-12-01T10:00:00Z",
-  "ct_modify": "2026-12-14T09:00:00Z"
-}
-
-
-logging:
-  level:
-    root: WARN
-
-    # Наша интеграция с META
-    ru.sber.prm.sdex.kafka.MetaKafkaMessageProcessor: INFO
-    ru.sber.prm.sdex.kafka.MetaKafkaConsumerConfiguration: INFO
-    ru.sber.prm.sdex.client.aibackend: INFO
-
-    # Существующие интеграции
-    ru.sber.prm.sdex.scheduler: WARN
-    ru.sber.prm.sdex.service: WARN
-    ru.sber.prm.sdex.kafka.SdexDatasetStatusProducer: WARN
-    ru.sber.prm.sdex.kafka.SendUploadStatusOfRegisterProducer: WARN
-    ru.sber.prm.sdex.client.sbp.feign.FeignSbpClient: WARN
-
-    # Системное логирование
-    org.apache.kafka: WARN
-    org.springframework.kafka: WARN
-    org.springframework.cloud.stream: WARN
-    org.springframework.integration: WARN
-    org.springframework: WARN
-    org.hibernate: WARN
-    com.zaxxer.hikari: WARN
-    liquibase: WARN
-
-
-
 ```
