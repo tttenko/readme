@@ -1,5 +1,201 @@
 ```java
 
+package ru.sber.prm.service.meta
+
+import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Propagation
+import org.springframework.transaction.annotation.Transactional
+import ru.sber.prm.entity.InitiativeMetaAiObjectEntity
+import ru.sber.prm.repository.AIAgentRepository
+import ru.sber.prm.repository.InitiativeMetaAiObjectRepository
+import ru.sber.prm.repository.meta.MetaAiAgentStateRepository
+import ru.sber.prm.service.meta.synchronization.MetaAffectedInitiativesService
+import ru.sber.prm.service.meta.synchronization.MetaAiObjectRelationService
+import ru.sber.prm.service.meta.synchronization.MetaInitiativeLookupService
+import ru.sber.prm.service.meta.synchronization.MetaLocalObjectReconciliationService
+import ru.sber.prm.service.metaaiobjects.MetaAiObjectsHistoryService
+import java.util.UUID
+
+/** Управляет синхронизацией связанных ИИ-объектов инициатив. */
+@Service
+@Transactional(propagation = Propagation.MANDATORY)
+class MetaAiObjectSynchronizationService(
+    private val metaAiAgentStateRepository: MetaAiAgentStateRepository,
+    private val initiativeMetaAiObjectRepository: InitiativeMetaAiObjectRepository,
+    private val aiAgentRepository: AIAgentRepository,
+    private val metaSnapshotLockService: MetaSnapshotLockService,
+    private val initiativeLookup: MetaInitiativeLookupService,
+    private val affectedInitiatives: MetaAffectedInitiativesService,
+    private val relationService: MetaAiObjectRelationService,
+    private val reconciliationService: MetaLocalObjectReconciliationService,
+    private val metaAiObjectsHistoryService: MetaAiObjectsHistoryService
+) {
+
+    /** Пересчитывает связь после принятия новой версии ИИ-агента META. */
+    fun synchronizeByMetaAgentId(metaAgentGuid: UUID): Set<Long> {
+        metaSnapshotLockService.lockSynchronization()
+
+        return synchronizeAgents(listOf(metaAgentGuid), allowDetach = true)
+    }
+
+    /** Пересчитывает агентов объекта управления EDAS с сохранением действующих связей. */
+    fun synchronizeByControlObjectGuid(controlObjectGuid: UUID): Set<Long> =
+        synchronizeByControlObjectGuid(controlObjectGuid, emptySet())
+
+    /** Учитывает инициативы с локальными КЭ, даже если у модуля пока нет агента. */
+    fun synchronizeByControlObjectGuid(controlObjectGuid: UUID, affectedInitiativeIds: Set<Long>): Set<Long> {
+        metaSnapshotLockService.lockSynchronization()
+
+        val agents = metaAiAgentStateRepository.findAllByModuleControlObjectId(controlObjectGuid)
+        val guids = agents.map { it.metaAgentGuid }.distinct().sorted()
+
+        return synchronizeAgents(guids, allowDetach = false, initialIds = affectedInitiativeIds)
+    }
+
+    /** Повторяет поиск соответствий по указанным ключам CROSSGOAL. */
+    fun synchronizeByCrossgoals(crossgoals: Set<String>): Set<Long> {
+        metaSnapshotLockService.lockSynchronization()
+
+        val guids = initiativeLookup.findAgentsByKeys(crossgoals)
+
+        return synchronizeAgents(guids, allowDetach = false)
+    }
+
+    /** Пересчитывает связи инициативы после изменения локальных КЭ или данных Jira. */
+    fun synchronizeByInitiative(initiativeId: Long, crossgoals: Set<String>): Set<Long> {
+        metaSnapshotLockService.lockSynchronization()
+
+        return synchronizeInitiative(initiativeId, crossgoals)
+    }
+
+    /**
+     * Выполняет изменение источников CROSSGOAL и пересчитывает связи
+     * по предыдущему и актуальному ключам инициативы.
+     *
+     * Используется при изменении jira_issue или agent_jira_url.
+     * Изменение данных и запись истории выполняются в одной транзакции.
+     */
+    fun <T> updateCrossgoalSources(initiativeId: Long, change: () -> T): T {
+        metaSnapshotLockService.lockSynchronization()
+
+        val previousCrossgoal = initiativeLookup.resolveEffectiveCrossgoal(initiativeId)
+
+        val result = change()
+
+        initiativeMetaAiObjectRepository.flush()
+
+        val currentCrossgoal = initiativeLookup.resolveEffectiveCrossgoal(initiativeId)
+        val crossgoals = setOfNotNull(previousCrossgoal, currentCrossgoal)
+
+        val affectedInitiativeIds = affectedInitiatives.findByInitiative(initiativeId, crossgoals)
+        val before = metaAiObjectsHistoryService.captureVisibleState(affectedInitiativeIds)
+
+        synchronizeInitiative(initiativeId, crossgoals)
+
+        metaAiObjectsHistoryService.writeMetaSyncEvents(before, affectedInitiativeIds)
+
+        return result
+    }
+
+    /** Возвращает инициативы, затронутые изменением агента META. */
+    fun affectedByAi(guid: UUID, crossgoal: String?): Set<Long> =
+        affectedInitiatives.findByAgent(guid, crossgoal)
+
+    /** Возвращает инициативы, затронутые изменением объекта управления EDAS. */
+    fun affectedByEdas(guid: UUID, ciSolutions: Set<String>): Set<Long> =
+        affectedInitiatives.findByControlObject(guid, ciSolutions)
+
+    /** Учитывает действующие и потенциальные связи инициативы. */
+    fun affectedByInitiative(initiativeId: Long, crossgoals: Set<String>): Set<Long> =
+        affectedInitiatives.findByInitiative(initiativeId, crossgoals)
+
+    /** Определяет актуальный CROSSGOAL инициативы. */
+    @Transactional(readOnly = true)
+    fun resolveEffectiveCrossgoal(initiativeId: Long): String? =
+        initiativeLookup.resolveEffectiveCrossgoal(initiativeId)
+
+    /** Находит связанных и потенциальных агентов инициативы и пересчитывает их связи. */
+    private fun synchronizeInitiative(initiativeId: Long, crossgoals: Set<String>): Set<Long> {
+        val activeGuids = initiativeMetaAiObjectRepository.findActiveMetaAgentGuidsByInitiativeId(initiativeId)
+        val currentCrossgoal = initiativeLookup.resolveEffectiveCrossgoal(initiativeId)
+        val candidateGuids = initiativeLookup.findAgentsByKeys(crossgoals + listOfNotNull(currentCrossgoal))
+
+        val guids = (activeGuids + candidateGuids).distinct().sorted()
+
+        return synchronizeAgents(guids, allowDetach = false, initialIds = setOf(initiativeId))
+    }
+
+    /** Пересчитывает локальные строки после обработки всей группы агентов. */
+    private fun synchronizeAgents(
+        guids: List<UUID>,
+        allowDetach: Boolean,
+        initialIds: Set<Long> = emptySet()
+    ): Set<Long> {
+        val affectedInitiativeIds = initialIds.toMutableSet()
+
+        for (guid in guids) {
+            synchronizeAgent(guid, allowDetach, affectedInitiativeIds)
+        }
+
+        reconciliationService.reconcileInitiatives(affectedInitiativeIds)
+
+        return affectedInitiativeIds
+    }
+
+    /**
+     * Обновляет действующую связь или создаёт новую при однозначном совпадении.
+     * Снятие действующей связи разрешено только при получении новой версии агента META.
+     */
+    private fun synchronizeAgent(guid: UUID, allowDetach: Boolean, affected: MutableSet<Long>) {
+        val agent = metaAiAgentStateRepository.findById(guid).orElse(null) ?: return
+
+        val crossgoal = MetaAiObjectCrossgoalResolver.normalize(agent.crossgoal)
+        val relation = findActiveRelation(guid)
+
+        if (relation != null) {
+            val initiative = requireNotNull(relation.initiative)
+
+            aiAgentRepository.findByIdForUpdate(initiative.id)
+            affected.add(initiative.id)
+
+            val existingCrossgoal = MetaAiObjectCrossgoalResolver.normalize(relation.crossgoal)
+
+            if (!allowDetach || (crossgoal != null && crossgoal == existingCrossgoal)) {
+                relationService.updateRelation(relation, initiative, agent, requireNotNull(relation.crossgoal))
+
+                return
+            }
+
+            relationService.releaseRelation(relation)
+
+            initiativeMetaAiObjectRepository.flush()
+        }
+
+        val initiativeId = initiativeLookup.findInitiativeId(crossgoal) ?: return
+
+        val initiative = aiAgentRepository.findByIdForUpdate(initiativeId)
+            ?.takeIf { it.disabled != true }
+            ?: return
+
+        affected.add(initiativeId)
+
+        relationService.createAutomaticRelation(initiative, agent, requireNotNull(crossgoal))
+    }
+
+    /** Возвращает единственную действующую связь агента META. */
+    private fun findActiveRelation(guid: UUID): InitiativeMetaAiObjectEntity? {
+        val activeRelations = initiativeMetaAiObjectRepository.findAllByMetaAgentGuid(guid)
+            .filter { it.isActive }
+
+        check(activeRelations.size <= 1) {
+            "Для GUID $guid найдено несколько активных связей"
+        }
+
+        return activeRelations.singleOrNull()
+    }
+}
+
+
 ФАЙЛ 02   src/main/kotlin/ru/sber/prm/entity/InitiativeMetaAiObjectEntity.kt
 ================================================================================================
 
