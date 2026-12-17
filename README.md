@@ -1,5 +1,227 @@
 ```java
 
+1. MetaAiObjectResponse.kt
+Заменяем существующий DTO. Первоначальные восемь полей сохраняем.
+package ru.sber.prm.dto.metaaiobjects
+
+import io.swagger.v3.oas.annotations.media.Schema
+import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSyncStatus
+import ru.sber.prm.service.metaaiobjects.model.MetaAiObjectType
+import java.time.Instant
+import java.util.UUID
+
+/**
+ * Данные связанного AI-объекта инициативы для отображения в списке.
+ */
+@Schema(description = "Данные связанного AI-агента или LLM-решения")
+data class MetaAiObjectResponse(
+
+    @field:Schema(description = "ID записи связанного AI-объекта", example = "512")
+    val id: Long,
+
+    @field:Schema(description = "КЭ связанного объекта", example = "CI12345678", nullable = true)
+    val ci: String?,
+
+    @field:Schema(description = "Наименование AI-объекта", example = "Ассистент кассовых операций", nullable = true)
+    val name: String?,
+
+    @field:Schema(description = "Тип объекта: AGENT — ИИ-агент, LLM_SOLUTION — LLM-решение, null — тип не определён", example = "AGENT", nullable = true)
+    val type: MetaAiObjectType?,
+
+    @field:Schema(description = "Идентификатор объекта в GigaUsage", example = "GIGAUSAGE-123456", nullable = true)
+    val gigaUsageId: String?,
+
+    @field:Schema(description = "Прямая ссылка на объект в META", example = "https://meta.sber.ru/objects/512", nullable = true)
+    val metaLink: String?,
+
+    @field:Schema(description = "Количество активных отклонений связанного объекта", example = "2")
+    val deviationCount: Int,
+
+    @field:Schema(description = "Список активных отклонений объекта, отсортированный по приоритету")
+    val deviations: List<MetaAiObjectDeviationResponse>,
+
+    @field:Schema(description = "Статус жизненного цикла ИИ-агента из справочника META НСИ", nullable = true)
+    val agentStatus: MetaDirectoryValue?,
+
+    @field:Schema(description = "Статус синхронизации связанного объекта с META", example = "SYNCED")
+    val syncStatus: InitiativeMetaAiObjectSyncStatus,
+
+    @field:Schema(description = "Дата и время последней синхронизации с META", example = "2026-12-17T07:30:00Z", nullable = true)
+    val lastSyncAt: Instant?,
+
+    @field:Schema(description = "Уникальный идентификатор ИИ-агента в META", example = "d2cc8cdc-87c4-4f3c-a638-6352ce4a3761", nullable = true)
+    val metaAgentGuid: UUID?,
+
+    @field:Schema(description = "Сведения о связанном объекте управления EDAS", nullable = true)
+    val controlObject: MetaControlObjectResponse?
+)
+
+2. MetaAiObjectDetailResponse.kt
+Новый DTO для детальной карточки связанного объекта.
+package ru.sber.prm.dto.metaaiobjects
+
+import io.swagger.v3.oas.annotations.media.Schema
+import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSyncStatus
+import ru.sber.prm.service.metaaiobjects.model.MetaAiObjectType
+import java.time.Instant
+
+/**
+ * Детальная информация о связанном AI-объекте инициативы.
+ */
+@Schema(description = "Детальная карточка связанного AI-агента или LLM-решения")
+data class MetaAiObjectDetailResponse(
+
+    @field:Schema(description = "ID записи связанного AI-объекта", example = "512")
+    val id: Long,
+
+    @field:Schema(description = "КЭ связанного объекта", example = "CI12345678", nullable = true)
+    val ci: String?,
+
+    @field:Schema(description = "Наименование AI-объекта", example = "Ассистент кассовых операций", nullable = true)
+    val name: String?,
+
+    @field:Schema(description = "Тип объекта: AGENT — ИИ-агент, LLM_SOLUTION — LLM-решение, null — тип не определён", example = "AGENT", nullable = true)
+    val type: MetaAiObjectType?,
+
+    @field:Schema(description = "Идентификатор объекта в GigaUsage", example = "GIGAUSAGE-123456", nullable = true)
+    val gigaUsageId: String?,
+
+    @field:Schema(description = "Прямая ссылка на объект в META", example = "https://meta.sber.ru/objects/512", nullable = true)
+    val metaLink: String?,
+
+    @field:Schema(description = "Статус жизненного цикла ИИ-агента из справочника META НСИ", nullable = true)
+    val agentStatus: MetaDirectoryValue?,
+
+    @field:Schema(description = "Статус синхронизации связанного объекта с META", example = "SYNCED")
+    val syncStatus: InitiativeMetaAiObjectSyncStatus,
+
+    @field:Schema(description = "Дата и время последней синхронизации с META", example = "2026-12-17T07:30:00Z", nullable = true)
+    val lastSyncAt: Instant?,
+
+    @field:Schema(description = "Дополнительные сведения об ИИ-агенте или LLM-решении")
+    val description: MetaAiObjectDescription,
+
+    @field:Schema(description = "Сведения о связанном объекте управления EDAS", nullable = true)
+    val controlObject: MetaControlObjectResponse?,
+
+    @field:Schema(description = "Список активных отклонений объекта, отсортированный по приоритету")
+    val deviations: List<MetaAiObjectDeviationResponse>,
+
+    @field:Schema(description = "Количество активных отклонений связанного объекта", example = "2")
+    val deviationCount: Int
+)
+
+3. MetaAiObjectDescription.kt
+Новый DTO для дополнительных сведений об ИИ-агенте из META.
+package ru.sber.prm.dto.metaaiobjects
+
+import io.swagger.v3.oas.annotations.media.Schema
+import tools.jackson.databind.JsonNode
+import java.util.UUID
+
+/**
+ * Дополнительные сведения об ИИ-агенте или LLM-решении из META.
+ */
+@Schema(description = "Дополнительные сведения об ИИ-агенте или LLM-решении")
+data class MetaAiObjectDescription(
+
+    @field:Schema(description = "Уникальный идентификатор ИИ-агента в META", example = "d2cc8cdc-87c4-4f3c-a638-6352ce4a3761", nullable = true)
+    val agentGuid: UUID?,
+
+    @field:Schema(description = "Уникальный номер ИИ-агента в META", example = "AI12345678", nullable = true)
+    val agentCi: String?,
+
+    @field:Schema(description = "Описание ИИ-агента или LLM-решения", example = "Автоматизация обработки кассовых операций", nullable = true)
+    val description: String?,
+
+    @field:Schema(description = "Признак ИИ-агента: true — ИИ-агент, false — LLM-решение", example = "true", nullable = true)
+    val isAgent: Boolean?,
+
+    @field:Schema(description = "Уровень зрелости ИИ-агента", example = "3", nullable = true)
+    val maturity: Int?,
+
+    @field:Schema(description = "Класс критичности из справочника META НСИ", nullable = true)
+    val criticality: MetaDirectoryValue?,
+
+    @field:Schema(description = "Ключ задачи CROSSGOAL, полученный из META", example = "CROSSGOAL-12345", nullable = true)
+    val crossgoal: String?,
+
+    @field:Schema(description = "Признак отсутствия связанного процесса", example = "false", nullable = true)
+    val processAbsent: Boolean?,
+
+    @field:Schema(
+        description = "Массив идентификаторов связанных процессов",
+        example = """["d2cc8cdc-87c4-4f3c-a638-6352ce4a3761"]""",
+        nullable = true
+    )
+    val process: JsonNode?,
+
+    @field:Schema(description = "Ссылка на КА ФО", example = "https://meta.sber.ru/cafo/d2cc8cdc-87c4-4f3c-a638-6352ce4a3761", nullable = true)
+    val cafoLink: String?
+)
+
+Здесь важно сохранить различие между двумя полями.
+Поле	Источник	Назначение
+ci	EDAS.service_desk_id или локальный ci_solution	КЭ решения
+agentCi	AI.ci	Номер ИИ-агента в META
+Это прямо предусмотрено документацией.
+4. MetaControlObjectResponse.kt
+Новый DTO для блока «Связь с объектом управления».
+package ru.sber.prm.dto.metaaiobjects
+
+import io.swagger.v3.oas.annotations.media.Schema
+import java.time.Instant
+import java.util.UUID
+
+/**
+ * Сведения об объекте управления EDAS, связанном с AI-объектом инициативы.
+ */
+@Schema(description = "Сведения о связанном объекте управления EDAS")
+data class MetaControlObjectResponse(
+
+    @field:Schema(description = "Уникальный идентификатор объекта управления в EDAS", example = "f81d4fae-7dec-4e15-80d0-001122334455")
+    val guid: UUID,
+
+    @field:Schema(description = "Краткое наименование объекта управления, при отсутствии — полное", example = "Модуль кассовых операций", nullable = true)
+    val name: String?,
+
+    @field:Schema(description = "Статус жизненного цикла объекта управления из справочника META НСИ", nullable = true)
+    val status: MetaDirectoryValue?,
+
+    @field:Schema(description = "Дата начала тестовой эксплуатации объекта управления", example = "2026-05-15T00:00:00Z", nullable = true)
+    val pilotDate: Instant?,
+
+    @field:Schema(description = "Дата начала промышленной эксплуатации объекта управления", example = "2026-07-20T00:00:00Z", nullable = true)
+    val productionDate: Instant?,
+
+    @field:Schema(description = "Наименование релизного объекта с приоритетом промышленного релиза", example = "Релиз 2.1.0", nullable = true)
+    val releaseName: String?,
+
+    @field:Schema(description = "Ссылка на релизный объект", example = "https://meta.sber.ru/releases/12345", nullable = true)
+    val releaseUrl: String?
+)
+
+Поле guid оставляем обязательным, поскольку при отсутствии самого объекта управления возвращаем controlObject = null.
+5. MetaDirectoryValue.kt
+Общий DTO для расшифровки значений справочников НСИ.
+package ru.sber.prm.dto.metaaiobjects
+
+import io.swagger.v3.oas.annotations.media.Schema
+
+/**
+ * Значение справочника META НСИ.
+ */
+@Schema(description = "Значение справочника META НСИ")
+data class MetaDirectoryValue(
+
+    @field:Schema(description = "Технический код значения справочника", example = "CANCELLED")
+    val code: String,
+
+    @field:Schema(description = "Отображаемое наименование значения справочника", example = "Отменён", nullable = true)
+    val name: String?
+)
+
+
 package ru.sber.prm.service.meta
 
 import org.springframework.stereotype.Service
