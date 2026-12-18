@@ -1,4 +1,23 @@
 ```java
+
+
+SELECT
+    id,
+    consumer_name,
+    topic,
+    partition,
+    message_offset,
+    retry_count,
+    error_code,
+    error_description,
+    status,
+    created_at,
+    updated_at
+FROM meta_integration_error
+WHERE consumer_name = 'prm-integr-ai-agent'
+ORDER BY id DESC;
+
+
  SELECT consumer_name,
        topic,
        partition,
