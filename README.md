@@ -1,199 +1,223 @@
 ```java
 
-MetaAiObjectHistoryResponse.kt — заменить полностью
-Меняем LocalDateTime на Instant, чтобы возвращать дату в формате 2026-11-09T12:30:00Z, как в документации.
-package ru.sber.prm.dto.metaaiobjects
+@Transactional(rollbackFor = [Exception::class])
+fun patchDataInJira(id: Long, request: Map<String, Any?>) {
+    checkPatchPermissions(request.keys)
 
-import io.swagger.v3.oas.annotations.media.Schema
-import ru.sber.prm.entity.enums.InitiativeAiObjectEventType
-import java.time.Instant
+    val hasCiSolutions = request.containsKey("ciSolutions")
+    val otherFields = request - "ciSolutions"
+    val currentUserId = userInfoProvider.currentUser().id
 
-/**
- * Запись истории изменений связанных AI-объектов инициативы.
- */
-@Schema(description = "История изменений связанных ИИ-агентов и LLM-решений")
-data class MetaAiObjectHistoryResponse(
+    // Сохраняем тот же порядок блокировок, что при синхронизации META.
+    metaSnapshotLockService.lockSynchronization()
 
-    @field:Schema(description = "ID записи истории")
-    val id: Long,
+    val agent = aiAgentRepository.findByIdForUpdate(id) ?: throw AiNotFoundException(
+        errorCode = AGENT_NOT_FOUND,
+        message = messageProvider[AGENT_NOT_FOUND]
+    )
 
-    @field:Schema(description = "Дата и время события в UTC")
-    val eventAt: Instant,
+    if (hasCiSolutions && (agent.disabled == true || agent.archivedAt != null)) {
+        throw AccessDeniedException("Редактирование КЭ недоступно для этой инициативы")
+    }
 
-    @field:Schema(description = "Тип события")
-    val eventType: InitiativeAiObjectEventType,
+    if (agent.disabled == true && agent.archivedAt != null) {
+        throw AiConflictException(
+            errorCode = AGENT_ARCHIVED,
+            message = messageProvider[AGENT_ARCHIVED]
+        )
+    }
 
-    @field:Schema(description = "Количество уникальных изменённых объектов")
-    val changedObjectsCount: Int,
+    if (otherFields.isNotEmpty()) {
+        val operationDetails = "Patch agent with id: $id and userId: $currentUserId"
 
-    @field:Schema(description = "Описание события")
-    val message: String,
+        updateOptionalFields(agent, otherFields, currentUserId, operationDetails)
 
-    @field:Schema(description = "Редактор импорта или META")
-    val editor: String
-)
+        if ("enablers" in otherFields) {
+            enablerUpdater.updateEnablers(agent, otherFields["enablers"])
+        }
+    }
 
-2. InitiativeAiObjectHistoryRepository.kt — заменить полностью
-Добавляем фильтрацию по типам событий непосредственно в запросе к БД.
+    val ciChanged = hasCiSolutions && ciSolutionsUpdater.updateCiSolutions(
+        agent, request["ciSolutions"], currentUserId
+    )
 
-Это важно для корректного расчёта totalElements, totalPages и заполнения страниц.
-package ru.sber.prm.repository
+    if (otherFields.isEmpty() && !ciChanged) return
 
-import org.springframework.data.domain.Page
-import org.springframework.data.domain.Pageable
-import org.springframework.data.jpa.repository.JpaRepository
-import org.springframework.data.jpa.repository.Query
-import org.springframework.data.repository.query.Param
-import org.springframework.stereotype.Repository
-import ru.sber.prm.entity.InitiativeAiObjectHistoryEntity
-import ru.sber.prm.entity.enums.InitiativeAiObjectEventType
+    val changedStatusSla = if ("statusSla" in otherFields) {
+        statusSlaUpdater.update(agent, otherFields["statusSla"])
+    } else {
+        emptyList()
+    }
 
-/**
- * Репозиторий истории изменений связанных AI-объектов инициатив.
- */
-@Repository
-interface InitiativeAiObjectHistoryRepository : JpaRepository<InitiativeAiObjectHistoryEntity, Long> {
+    agent.importStatus = "blocked"
 
-    /** Возвращает страницу событий инициативы указанных типов. */
-    @Query("""
-        SELECT h
-        FROM InitiativeAiObjectHistoryEntity h
-        WHERE h.initiative.id = :initiativeId
-          AND h.eventType IN :eventTypes
-    """)
-    fun findByInitiativeIdAndEventTypeIn(
-        @Param("initiativeId") initiativeId: Long,
-        @Param("eventTypes") eventTypes: Collection<InitiativeAiObjectEventType>,
-        pageable: Pageable
-    ): Page<InitiativeAiObjectHistoryEntity>
+    if (otherFields.isNotEmpty()) {
+        jiraChangeCreator.createChanges(agent, otherFields, changedStatusSla, currentUserId)
+    }
+
+    aiAgentRepository.saveAndFlush(agent)
 }
 
-Старый метод findByInitiativeId() в предоставленном коде использовался только в MetaAiObjectHistoryReader. Если в проекте остались другие его вызовы, можешь сохранить оба метода.
-3. MetaAiObjectHistoryReader.kt — заменить полностью
-Основные изменения находятся здесь.
-package ru.sber.prm.service.metaaiobjects.history
+/** Проверяет каждое переданное поле, включая поля с явным null. */
+private fun checkPatchPermissions(fields: Set<String>) {
+    val authorities = SecurityContextHolder.getContext().authentication?.authorities.orEmpty()
+        .map { it.authority }
 
-import org.springframework.data.domain.Page
-import org.springframework.data.domain.PageRequest
-import org.springframework.data.domain.Sort
-import org.springframework.data.repository.findByIdOrNull
+    val canEditCi = "TRANSFORMATION_OFFICE" in authorities
+    val canEditOther = "PROJECT_OFFICE" in authorities || "CMS_ADMIN" in authorities
+
+    val allowed = fields.all { field ->
+        if (field == "ciSolutions") canEditCi else canEditOther
+    }
+
+    if (!allowed || (!canEditCi && !canEditOther)) {
+        throw AccessDeniedException("Недостаточно прав для изменения полей инициативы")
+    }
+}
+
+package ru.sber.prm.service.aiagent
+
 import org.springframework.stereotype.Service
-import ru.sber.prm.dto.auth.UserAccountDto
-import ru.sber.prm.dto.metaaiobjects.MetaAiObjectHistoryResponse
-import ru.sber.prm.entity.InitiativeAiObjectHistoryEntity
-import ru.sber.prm.entity.enums.InitiativeAiObjectEventType
+import org.springframework.transaction.annotation.Propagation
+import org.springframework.transaction.annotation.Transactional
+import ru.sber.prm.entity.AIAgentEntity
+import ru.sber.prm.entity.InitiativeMetaAiObjectEntity
+import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSource
+import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSyncStatus
 import ru.sber.prm.exception.AiBadRequestException
-import ru.sber.prm.exception.AiNotFoundException
 import ru.sber.prm.messageprovider.MessageProvider
-import ru.sber.prm.repository.AIAgentRepository
-import ru.sber.prm.repository.InitiativeAiObjectHistoryRepository
-import ru.sber.prm.service.auth.UserAccountService
-import ru.sber.prm.utils.Metadata.ErrorMessages.INITIATIVE_NOT_FOUND
+import ru.sber.prm.repository.InitiativeMetaAiObjectRepository
+import ru.sber.prm.service.meta.MetaAiObjectSynchronizationService
+import ru.sber.prm.service.metaaiobjects.MetaAiObjectsHistoryService
+import ru.sber.prm.service.metaaiobjects.history.MetaAiObjectVisibleStateService
 import ru.sber.prm.utils.Metadata.ErrorMessages.IncorrectInputValue
-import java.time.ZoneId
+import java.time.LocalDateTime
 
-/** Загружает историю инициативы и формирует ответ для пользователя. */
+/** Заменяет только редактируемый набор локальных КЭ (UC-4, BE 15, 18, 26). */
 @Service
-class MetaAiObjectHistoryReader(
-    private val aiAgentRepository: AIAgentRepository,
-    private val historyRepository: InitiativeAiObjectHistoryRepository,
-    private val userAccountService: UserAccountService,
+class CiSolutionsUpdater(
+    private val initiativeMetaAiObjectRepository: InitiativeMetaAiObjectRepository,
+    private val metaAiObjectSynchronizationService: MetaAiObjectSynchronizationService,
+    private val metaAiObjectsHistoryService: MetaAiObjectsHistoryService,
+    private val visibleStateService: MetaAiObjectVisibleStateService,
     private val messageProvider: MessageProvider
 ) {
 
-    /** Возвращает события в порядке убывания даты и идентификатора. */
-    fun getHistory(initiativeId: Long, page: Int, size: Int): Page<MetaAiObjectHistoryResponse> {
-        validateRequest(initiativeId, page, size)
-        validateInitiative(initiativeId)
+    /** Вызывается после блокировки META и строки инициативы в PATCH. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    fun updateCiSolutions(agent: AIAgentEntity, rawValue: Any?, userId: Long): Boolean {
+        if (rawValue == null) return false
 
-        val pageable = PageRequest.of(page, size, Sort.by(Sort.Order.desc("createdAt"), Sort.Order.desc("id")))
+        val requested = parseCiSolutions(rawValue)
+        val active = initiativeMetaAiObjectRepository.findActiveByInitiativeId(agent.id)
 
-        val events = historyRepository.findByInitiativeIdAndEventTypeIn(initiativeId, VISIBLE_EVENTS, pageable)
+        // Как в GET, КЭ агента определяется по связанному модулю ЕДАС.
+        val linked = active.filter { it.metaAgentGuid != null }
+        val protectedCis = visibleStateService.resolveRelations(linked).mapNotNull { it.ci }.toSet()
 
-        val users = loadUsers(events.content)
+        val editable = active.filter {
+            it.metaAgentGuid == null && it.source != InitiativeMetaAiObjectSource.META_SYNC &&
+                !it.ciSolution.isNullOrBlank() && it.ciSolution !in protectedCis
+        }
 
-        return events.map { event ->
-            val createdAt = requireNotNull(event.createdAt) {
-                "Не указана дата события истории ${event.id}"
+        val current = editable.mapNotNull { it.ciSolution }.toSet()
+        val desired = requested - protectedCis
+
+        if (current == desired) return false
+
+        val added = desired - current
+        val removed = editable.filter { it.ciSolution !in desired }
+        val editor = userId.toString()
+
+        if (added.isNotEmpty()) {
+            val rows = initiativeMetaAiObjectRepository.findAllWithCiSolutionByInitiativeId(agent.id)
+            restoreOrCreate(agent, rows, added, editor)
+        }
+
+        removed.forEach {
+            it.isActive = false
+            it.updatedBy = editor
+            it.updatedAt = LocalDateTime.now()
+        }
+
+        initiativeMetaAiObjectRepository.flush()
+
+        synchronizeAfterPatch(agent.id)
+
+        return true
+    }
+
+    /** Проверяет значения КЭ и исключает повторы. */
+    private fun parseCiSolutions(rawValue: Any): Set<String> {
+        val values = rawValue as? List<*> ?: invalidValue()
+
+        return values.mapTo(linkedSetOf()) { value ->
+            (value as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: invalidValue()
+        }
+    }
+
+    /** Восстанавливает ранее удалённую локальную строку или создаёт новую. */
+    private fun restoreOrCreate(
+        agent: AIAgentEntity,
+        rows: List<InitiativeMetaAiObjectEntity>,
+        added: Set<String>,
+        userId: String
+    ) {
+        val localStatus = InitiativeMetaAiObjectSyncStatus.PENDING_SYNC
+
+        val inactiveByCi = rows.asSequence()
+            .filter { !it.isActive && it.metaAgentGuid == null && it.source != InitiativeMetaAiObjectSource.META_SYNC }
+            .filter { it.ciSolution in added }
+            .groupBy { it.ciSolution }
+
+        for (ci in added) {
+            val inactive = inactiveByCi[ci]?.minByOrNull { it.id }
+
+            if (inactive != null) {
+                inactive.isActive = true
+                inactive.manualCiSolution = ci
+                inactive.crossgoal = null
+                inactive.syncStatus = localStatus
+                inactive.updatedBy = userId
+                inactive.updatedAt = LocalDateTime.now()
+            } else {
+                initiativeMetaAiObjectRepository.save(
+                    InitiativeMetaAiObjectEntity(
+                        initiative = agent,
+                        crossgoal = null,
+                        ciSolution = ci,
+                        manualCiSolution = ci,
+                        source = InitiativeMetaAiObjectSource.MANUAL,
+                        isActive = true,
+                        syncStatus = localStatus,
+                        createdBy = userId,
+                        updatedBy = userId,
+                        updatedAt = LocalDateTime.now()
+                    )
+                )
             }
-
-            MetaAiObjectHistoryResponse(
-                id = event.id,
-                eventAt = createdAt.atZone(ZoneId.systemDefault()).toInstant(),
-                eventType = event.eventType,
-                changedObjectsCount = event.changedObjectsCount,
-                message = buildMessage(event.changedObjectsCount),
-                editor = resolveEditor(event, users)
-            )
         }
     }
 
-    private fun validateRequest(initiativeId: Long, page: Int, size: Int) {
-        if (initiativeId <= 0 || page < 0 || size !in 1..100) {
-            throw AiBadRequestException(
-                errorCode = IncorrectInputValue,
-                message = messageProvider[IncorrectInputValue]
-            )
-        }
+    /** Сравнивает только автоматические изменения после применения ручного набора. */
+    private fun synchronizeAfterPatch(initiativeId: Long) {
+        val keys = setOfNotNull(metaAiObjectSynchronizationService.resolveEffectiveCrossgoal(initiativeId))
+        val scope = metaAiObjectSynchronizationService.affectedByInitiative(initiativeId, keys)
+
+        val before = metaAiObjectsHistoryService.captureVisibleState(scope)
+
+        metaAiObjectSynchronizationService.synchronizeByInitiative(initiativeId, keys)
+
+        metaAiObjectsHistoryService.writeMetaSyncEvents(before, scope)
     }
 
-    private fun validateInitiative(initiativeId: Long) {
-        aiAgentRepository.findByIdOrNull(initiativeId)
-            ?.takeIf { it.disabled != true }
-            ?: throw AiNotFoundException(
-                errorCode = INITIATIVE_NOT_FOUND,
-                message = messageProvider[INITIATIVE_NOT_FOUND]
-            )
-    }
-
-    /** Автоматическим событиям не требуется запрос учётных записей. */
-    private fun loadUsers(events: List<InitiativeAiObjectHistoryEntity>): Map<Long, UserAccountDto> {
-        val userIds = events.asSequence()
-            .filter { it.eventType != InitiativeAiObjectEventType.META_SYNC }
-            .mapNotNull { it.createdBy?.toLongOrNull() }
-            .toSet()
-
-        return if (userIds.isEmpty()) emptyMap() else userAccountService.getUsersByIds(userIds)
-    }
-
-    /** Для автоматических событий возвращает META, для импорта — исходного редактора. */
-    private fun resolveEditor(event: InitiativeAiObjectHistoryEntity, users: Map<Long, UserAccountDto>): String {
-        if (event.eventType == InitiativeAiObjectEventType.META_SYNC) return "META"
-
-        return event.createdBy?.toLongOrNull()
-            ?.let { users[it] }
-            ?.let { userAccountService.getFullName(it) }
-            ?.takeIf { it.isNotBlank() }
-            ?: event.createdByName?.takeIf { it.isNotBlank() }
-            ?: event.createdBy.orEmpty()
-    }
-
-    /** Формирует пользовательское сообщение с учётом количества объектов. */
-    private fun buildMessage(count: Int): String {
-        val word = if (count % 10 == 1 && count % 100 != 11) "объекту" else "объектам"
-
-        return "Получены новые сведения по $count $word инициативы"
-    }
-
-    private companion object {
-        val VISIBLE_EVENTS = setOf(
-            InitiativeAiObjectEventType.FILE_IMPORT,
-            InitiativeAiObjectEventType.META_SYNC
-        )
-    }
+    /** Не допускает частичного изменения при некорректном типе входного значения. */
+    private fun invalidValue(): Nothing = throw AiBadRequestException(
+        errorCode = IncorrectInputValue,
+        message = messageProvider[IncorrectInputValue]
+    )
 }
 
-/** Возвращает историю изменений инициативы от новых событий к старым. */
-@GetMapping("/{initiativeId}/meta-ai-objects/history")
-@PlatformAudit(dataType = GetIiAgentHistory, actionType = GetMetaAiObject, value = "Получение истории по связанным ии агентам")
-@PreAuthorize("hasAnyAuthority('TRANSFORMATION_OFFICE', 'CMS_ADMIN', 'PROJECT_OFFICE')")
-@Operation(summary = "Получение истории изменений связанных ИИ-агентов и LLM-решений")
-fun getMetaAiObjectsHistory(
-    @PathVariable("initiativeId") initiativeId: Long,
-    @RequestParam(name = "page", defaultValue = "0") page: Int,
-    @RequestParam(name = "size", defaultValue = "20") size: Int
-): Page<MetaAiObjectHistoryResponse> {
-    return metaAiObjectsHistoryService.getHistory(initiativeId, page, size)
-}
+
 
 ```
