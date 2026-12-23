@@ -420,10 +420,10 @@ class MetaKafkaConsumerConfiguration(
         CommonContainerStoppingErrorHandler()
 }
 
-1.4. InternalMetaInitialLoadController.kt
-Создать новый класс.
 package ru.sber.prm.sdex.controller.meta
 
+import io.swagger.v3.oas.annotations.tags.Tag
+import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.RequestMapping
@@ -432,29 +432,36 @@ import ru.sber.prm.auth.aspect.IntrospectApiKey
 import ru.sber.prm.sdex.kafka.meta.MetaPartitionProgress
 
 /**
- * Внутренний REST-контроллер получения состояния
- * первоначальной загрузки данных META.
+ * Внутренний REST-контроллер получения информации
+ * о состоянии первоначальной загрузки данных META.
  */
 @RestController
 @RequestMapping("/internal/v1/meta")
+@Tag(description = "Запросы к META", name = "Requests to META")
 @ConditionalOnProperty(
     prefix = "prm-auth",
     name = ["introspect-integration-enabled"],
     havingValue = "true"
 )
-class InternalMetaInitialLoadController(
+open class InternalMetaInitialLoadController @Autowired constructor(
     private val metaPartitionProgress: MetaPartitionProgress
 ) {
 
     /**
-     * Возвращает состояние первоначальной загрузки данных META
-     * по всем партициям топиков AI, ЕДАС и НСИ.
+     * Возвращает признак завершения первоначальной загрузки
+     * данных META по всем партициям топиков AI, ЕДАС и НСИ.
      *
      * @return true, если первоначальная загрузка завершена
      */
-    @IntrospectApiKey
     @GetMapping("/initial-load/completed")
-    fun isInitialLoadComplete(): Boolean {
+    @PlatformAudit(
+        dataType = META,
+        actionType = GET_META_INITIAL_LOAD_STATUS,
+        value = "Получение статуса первоначальной загрузки данных META",
+        unauthorized = true
+    )
+    @IntrospectApiKey
+    open fun isInitialLoadComplete(): Boolean {
         return metaPartitionProgress.isInitialLoadComplete()
     }
 }
