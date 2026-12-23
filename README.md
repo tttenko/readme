@@ -1,5 +1,4 @@
 ```java
-
 package ru.sber.prm.sdex.kafka.meta
 
 import com.fasterxml.jackson.databind.DeserializationFeature
@@ -12,7 +11,6 @@ import org.apache.kafka.common.TopicPartition
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.dao.DataAccessException
-import org.springframework.kafka.event.ListenerContainerIdleEvent
 import org.springframework.kafka.support.Acknowledgment
 import org.springframework.kafka.support.KafkaHeaders
 import org.springframework.kafka.support.KafkaNull
@@ -105,11 +103,13 @@ class MetaKafkaMessageProcessor(
                     offset,
                     failure.attempts,
                     failure.code,
-                    failure.description
+                    failure.description.lineSequence().first()
                 )
             }
         } catch (ex: RuntimeException) {
-            if (ex !is DataAccessException && ex !is TransactionException) throw ex
+            if (ex !is DataAccessException && ex !is TransactionException) {
+                throw ex
+            }
 
             log.error(
                 "META storage failure consumerName={} topic={} partition={} offset={} type={}",
@@ -127,7 +127,11 @@ class MetaKafkaMessageProcessor(
 
         ack.acknowledge()
 
-        progress.afterAck(consumer, group, TopicPartition(topic, partition))
+        progress.afterAck(
+            consumer,
+            group,
+            TopicPartition(topic, partition)
+        )
     }
 
     /**
@@ -200,7 +204,9 @@ class MetaKafkaMessageProcessor(
                     val status = ex.status()
                     val connection = ex is RetryableException && status == -1
 
-                    if (!connection && status !in 400..599) throw ex
+                    if (!connection && status !in 400..599) {
+                        throw ex
+                    }
 
                     val failure = if (connection) {
                         Failure(
@@ -229,11 +235,10 @@ class MetaKafkaMessageProcessor(
     }
 
     /**
-     * Формирует описание ошибки на основании ответа AiErrorDetails.
+     * Формирует описание ошибки на основании стандартного ответа AiErrorDetails.
      *
-     * Извлекает технический код ошибки и разрешённые наименования полей.
-     * Исключает произвольные значения входных данных, содержимое ответа
-     * и stack trace из диагностического описания.
+     * Сохраняет технический код, сведения о проблемных полях
+     * и безопасную диагностическую информацию.
      *
      * @param ex исключение Feign-клиента
      * @param source источник данных META
@@ -268,6 +273,14 @@ class MetaKafkaMessageProcessor(
             ?.takeIf { ERROR_CODE.matches(it) }
             ?: "FEIGN_$status"
 
+        val technicalDetails = error?.get("message")
+            ?.textValue()
+            ?.takeIf {
+                code == "META_PROCESSING_ERROR" &&
+                    it.length <= 2048 &&
+                    TECHNICAL_DETAILS.matches(it)
+            }
+
         val fields = error?.get("fieldErrors")
             ?.takeIf { it.isArray }
             ?.mapNotNull { it.get("key")?.textValue() }
@@ -277,18 +290,25 @@ class MetaKafkaMessageProcessor(
 
         val reason = when {
             fields.isNotEmpty() -> "Ошибка валидации полей: ${fields.joinToString()}"
-            code == "META_INVALID_PAYLOAD" -> "Некорректный формат данных META"
             status == 400 -> "Некорректные данные запроса"
-            status == 401 || status == 403 -> "Ошибка межсервисного доступа"
+            status == 401 -> "Ошибка межсервисной аутентификации"
+            status == 403 -> "Отсутствуют права доступа"
             status == 404 -> "Ресурс не найден"
+            status == 408 -> "Превышено время ожидания запроса"
             status == 429 -> "Превышен лимит запросов"
-            status >= 500 -> "Ошибка обработки в AI Backend или шлюзе"
+            status == 502 -> "Ошибка шлюза"
+            status == 503 -> "AI Backend недоступен"
+            status == 504 -> "Превышено время ожидания ответа AI Backend"
+            status >= 500 -> "Внутренняя ошибка AI Backend"
             else -> "Запрос отклонён"
         }
 
         return Failure(
             code = code,
-            description = "$source, AI Backend HTTP $status. $reason",
+            description = buildString {
+                append("$source, AI Backend HTTP $status. $reason")
+                technicalDetails?.let { append("\n").append(it) }
+            },
             attempts = attempt
         )
     }
@@ -308,26 +328,29 @@ class MetaKafkaMessageProcessor(
         val payload: ByteArray? = null
     )
 
-    /**
-     * Временная ошибка, допускающая повторную обработку сообщения.
-     */
+    /** Временная ошибка, допускающая повторную обработку сообщения. */
     private class TemporaryFailure(
         val failure: Failure
     ) : RuntimeException(failure.code)
 
     private companion object {
 
-        /** Справочники НСИ, используемые при формировании карточек AI-объектов. */
+        /** Допустимый формат технического кода ошибки. */
+        val ERROR_CODE = Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+        /** Формат безопасного технического описания ошибки. */
+        val TECHNICAL_DETAILS = Regex(
+            """exceptions=[A-Za-z0-9_.$]+(?: -> [A-Za-z0-9_.$]+)*(?:; SQLSTATE=[A-Z0-9]{5})?"""
+        )
+
+        /** Поддерживаемые справочники META НСИ. */
         val NSI_DIRECTORIES = setOf(
             "ai_agent_status",
             "as_criticality_type",
             "as_status_type"
         )
 
-        /** Допустимый формат технического кода ошибки. */
-        val ERROR_CODE = Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
-
-        /** Наименования полей, разрешённые для диагностических сообщений. */
+        /** Наименования полей, разрешённые для диагностики. */
         val VALIDATION_FIELDS = setOf(
             "id",
             "guid",
@@ -341,130 +364,30 @@ class MetaKafkaMessageProcessor(
         )
 
         /** HTTP-статусы, допускающие повторную обработку. */
-        val TEMPORARY_STATUSES = setOf(408, 429, 500, 502, 503, 504)
-
-        /** Формат допустимого ключа Kafka-сообщения. */
-        val UUID_KEY = Regex("(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
-    }
-}
-
-Часть 2. prm-ai-backend
-2.1. MetaPayloadMapper.kt
-Добавить импорт:
-import ru.sber.prm.exception.FieldError
-
-Заменить метод toNsiValue()
-/**
- * Формирует актуальное значение справочника META НСИ.
- *
- * Удалённый элемент всегда сохраняется как неактивный.
- * При отсутствии признака активности неудалённый элемент
- * считается активным.
- *
- * @param dto входящие данные элемента НСИ
- * @param id составной идентификатор элемента справочника
- * @param sourceChangedAt версия записи в источнике
- * @param updatedAt время обработки сообщения
- * @return актуальное состояние элемента справочника
- */
-fun toNsiValue(
-    dto: MetaNsiItemDto,
-    id: MetaNsiValueId,
-    sourceChangedAt: OffsetDateTime?,
-    updatedAt: OffsetDateTime
-): MetaNsiValueEntity =
-    MetaNsiValueEntity(
-        id = id,
-        name = dto.cvName,
-        sourceChangedAt = sourceChangedAt,
-        isActive = dto.clDeleted != true && dto.clActive != false,
-        updatedAt = updatedAt
-    )
-
-Заменить метод map()
-/**
- * Преобразует исходное JSON-сообщение META в соответствующий DTO.
- *
- * При некорректном формате атрибута формирует контролируемую
- * ошибку валидации с указанием наименования поля.
- *
- * @param payload исходное содержимое сообщения
- * @param type класс целевого DTO
- * @return десериализованное сообщение
- * @throws AiBadRequestException при некорректном формате данных
- */
-private fun <T> map(payload: ObjectNode, type: Class<T>): T {
-    return try {
-        objectMapper.treeToValue<T>(payload, type)
-    } catch (exception: JacksonException) {
-        val operationDetails = "Десериализация входящего сообщения META"
-
-        val errorMessage = MessageFormat.format(
-            messageProvider[META_INVALID_PAYLOAD],
-            type.simpleName
+        val TEMPORARY_STATUSES = setOf(
+            408, 429, 500, 502, 503, 504
         )
 
-        val fieldName = exception.path
-            .firstOrNull()
-            ?.propertyName
-            ?.takeIf { it in DIAGNOSTIC_FIELDS }
-
-        val fieldErrors = fieldName?.let {
-            listOf(
-                FieldError(
-                    key = it,
-                    messages = listOf(errorMessage)
-                )
-            )
-        }
-
-        log.logError(
-            operationDetails = operationDetails,
-            errorMessage = errorMessage
-        )
-
-        throw AiBadRequestException(
-            errorCode = META_INVALID_PAYLOAD,
-            message = errorMessage,
-            fieldErrors = fieldErrors,
-            operationDetails = operationDetails
+        /** Допустимый формат ключа Kafka-сообщения. */
+        val UUID_KEY = Regex(
+            "(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
         )
     }
 }
 
-Добавить в companion object
-private companion object {
-
-    /** Атрибуты META, разрешённые для диагностики ошибок десериализации. */
-    val DIAGNOSTIC_FIELDS = setOf(
-        "id",
-        "guid",
-        "date_last_change",
-        "module_control_object_id",
-        "directory",
-        "ck_id",
-        "ct_modify",
-        "cl_active",
-        "cl_deleted"
-    )
-}
-
-Если companion object уже существует, добавь в него только DIAGNOSTIC_FIELDS.
-2.2. MetaNsiService.kt
-Заменить целиком.
 package ru.sber.prm.service.meta
 
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
-import ru.sber.prm.entity.meta.MetaNsiValueId
+import ru.sber.prm.dto.meta.MetaAiAgentDto
 import ru.sber.prm.exception.AiBadRequestException
 import ru.sber.prm.exception.FieldError
 import ru.sber.prm.logger.logError
 import ru.sber.prm.logger.logger
 import ru.sber.prm.mapper.meta.MetaPayloadMapper
 import ru.sber.prm.messageprovider.MessageProvider
-import ru.sber.prm.repository.meta.MetaNsiValueRepository
+import ru.sber.prm.repository.meta.MetaAiAgentStateRepository
 import ru.sber.prm.service.metaaiobjects.MetaAiObjectsHistoryService
 import ru.sber.prm.utils.Metadata.ErrorMessages.META_REQUIRED_FIELD
 import tools.jackson.databind.node.ObjectNode
@@ -473,17 +396,18 @@ import java.time.OffsetDateTime
 import java.time.ZoneOffset
 
 /**
- * Обрабатывает сообщения нормативно-справочной информации META.
+ * Сохраняет актуальное состояние AI-агента META
+ * и инициирует пересчёт его связей с инициативами.
  *
- * Сохраняет актуальные значения используемых справочников,
- * контролирует версии входящих сообщений и формирует историю
- * фактических изменений отображаемых данных AI-объектов.
+ * Обеспечивает атомарное обновление снимка,
+ * связанных объектов и истории изменений.
  */
 @Service
-class MetaNsiService(
+class MetaAiAgentService(
     private val metaPayloadMapper: MetaPayloadMapper,
-    private val metaNsiValueRepository: MetaNsiValueRepository,
+    private val metaAiAgentStateRepository: MetaAiAgentStateRepository,
     private val metaSnapshotLockService: MetaSnapshotLockService,
+    private val metaAiObjectSynchronizationService: MetaAiObjectSynchronizationService,
     private val metaAiObjectsHistoryService: MetaAiObjectsHistoryService,
     private val messageProvider: MessageProvider
 ) {
@@ -491,116 +415,131 @@ class MetaNsiService(
     private val log by logger()
 
     /**
-     * Синхронизирует элемент справочника META НСИ.
+     * Обрабатывает новую версию AI-агента META.
      *
-     * Обрабатывает только поддерживаемые справочники.
-     * Принимает новую запись или более позднюю версию существующей записи.
-     * Повторные и устаревшие сообщения пропускает без изменения данных.
+     * Перед сохранением снимка фиксирует прежнюю связь,
+     * CROSSGOAL и GUID модуля объекта управления.
      *
-     * @param payload входящее сообщение META НСИ
-     * @throws AiBadRequestException при отсутствии обязательных атрибутов
+     * Пересчитывает затронутые инициативы и регистрирует
+     * фактические изменения пользовательских данных.
+     *
+     * @param payload полное актуальное состояние AI-агента
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     fun synchronize(payload: ObjectNode) {
-        val directory = getDirectory(payload)
+        val sanitizedPayload = MetaSnapshotSanitizer.sanitizeAgent(payload)
 
-        if (directory !in MetaNsiLookupService.SUPPORTED_DIRECTORIES) {
-            log.debug("Unsupported META NSI directory ignored")
+        val aiAgent = metaPayloadMapper.mapAiAgent(sanitizedPayload)
 
-            return
-        }
+        validate(aiAgent)
 
-        val item = metaPayloadMapper.mapNsiItem(payload)
+        val metaAgentGuid = requireNotNull(aiAgent.id)
 
-        val ckId = item.ckId ?: missingField("ck_id")
-
-        val id = MetaNsiValueId(
-            directory = directory,
-            value = ckId.toString()
+        val sourceChangedAt = MetaSnapshotVersionPolicy.normalize(
+            requireNotNull(aiAgent.dateLastChange)
         )
-
-        val incomingVersion = item.ctModify?.let {
-            MetaSnapshotVersionPolicy.normalize(it)
-        }
 
         metaSnapshotLockService.lockSynchronization()
 
         metaSnapshotLockService.lock(
-            namespace = "meta_nsi_value",
-            objectKey = "$directory:$ckId"
+            namespace = "meta_ai_agent_state",
+            objectKey = metaAgentGuid.toString()
         )
 
-        val stored = metaNsiValueRepository.findById(id).orElse(null)
+        val existingState = metaAiAgentStateRepository
+            .findById(metaAgentGuid)
+            .orElse(null)
 
-        val state = metaPayloadMapper.toNsiValue(
-            dto = item,
-            id = id,
-            sourceChangedAt = incomingVersion,
-            updatedAt = OffsetDateTime.now(ZoneOffset.UTC)
-        )
+        if (existingState != null) {
+            val sameContent = existingState.rawPayload == sanitizedPayload
 
-        if (stored != null) {
-            val storedVersion = stored.sourceChangedAt
+            val shouldUpdate = MetaSnapshotVersionPolicy.shouldUpdate(
+                objectType = "AI_AGENT",
+                objectId = metaAgentGuid,
+                incomingVersion = sourceChangedAt,
+                storedVersion = existingState.sourceChangedAt,
+                sameContent = sameContent
+            )
 
-            if (incomingVersion == null || (storedVersion != null && !incomingVersion.isAfter(storedVersion))) {
-                val sameVersion = incomingVersion == null && storedVersion == null ||
-                        incomingVersion != null &&
-                        storedVersion != null &&
-                        incomingVersion.isEqual(storedVersion)
-
-                if (sameVersion && (stored.name != state.name || stored.isActive != state.isActive)) {
-                    log.warn(
-                        "Conflicting NSI version: directory={}, ckId={}",
-                        directory,
-                        ckId
-                    )
-                }
-
-                return
-            }
+            if (!shouldUpdate) return
         }
 
-        val affectedInitiativeIds = metaAiObjectsHistoryService.affectedByNsi(
-            directory,
-            id.value
+        val previous = metaAiObjectSynchronizationService.capturePreviousState(
+            guid = metaAgentGuid,
+            crossgoal = existingState?.crossgoal,
+            moduleGuid = existingState?.moduleControlObjectId
         )
 
-        val before = metaAiObjectsHistoryService.captureVisibleState(affectedInitiativeIds)
+        val affectedInitiativeIds = metaAiObjectSynchronizationService.affectedByAi(
+            metaAgentGuid,
+            aiAgent.crossgoal
+        ) + setOfNotNull(previous.initiativeId)
 
-        metaNsiValueRepository.saveAndFlush(state)
+        val before = metaAiObjectsHistoryService.captureVisibleState(
+            affectedInitiativeIds
+        )
 
-        metaAiObjectsHistoryService.writeMetaSyncEvents(before, affectedInitiativeIds)
+        val state = metaPayloadMapper.toAiAgentState(
+            dto = aiAgent,
+            payload = sanitizedPayload,
+            sourceChangedAt = sourceChangedAt,
+            receivedAt = OffsetDateTime.now(ZoneOffset.UTC)
+        )
+
+        metaAiAgentStateRepository.saveAndFlush(state)
+
+        metaAiObjectSynchronizationService.synchronizeByMetaAgentId(
+            metaAgentGuid = metaAgentGuid,
+            previous = previous,
+            reason = MetaRecalculationReason.AGENT_SNAPSHOT
+        )
+
+        metaAiObjectsHistoryService.writeMetaSyncEvents(
+            before,
+            affectedInitiativeIds
+        )
+
+        log.info(
+            "META AI agent state processed: id={}, moduleChanged={}, version={}, operation={}",
+            metaAgentGuid,
+            previous.moduleGuid != state.moduleControlObjectId,
+            sourceChangedAt,
+            if (existingState == null) "INSERT" else "UPDATE"
+        )
     }
 
     /**
-     * Получает техническое наименование справочника из входящего сообщения.
+     * Проверяет обязательные технические атрибуты сообщения AI-агента.
      *
-     * @param payload входящее сообщение META НСИ
-     * @return техническое наименование справочника
-     * @throws AiBadRequestException при отсутствии обязательного поля directory
+     * @param aiAgent входящие данные AI-агента
+     * @throws AiBadRequestException при отсутствии обязательных атрибутов
      */
-    private fun getDirectory(payload: ObjectNode): String {
-        return payload.path("directory")
-            .takeIf { it.isTextual }
-            ?.asText()
-            ?.takeIf { it.isNotBlank() }
-            ?: missingField("directory")
-    }
+    private fun validate(aiAgent: MetaAiAgentDto) {
+        val missingFields = buildList {
+            if (aiAgent.id == null) add("id")
+            if (aiAgent.dateLastChange == null) add("date_last_change")
+        }
 
-    /**
-     * Формирует ошибку валидации обязательного атрибута НСИ.
-     *
-     * @param field наименование отсутствующего атрибута
-     * @throws AiBadRequestException ошибка валидации входящего сообщения
-     */
-    private fun missingField(field: String): Nothing {
-        val operationDetails = "Валидация сообщения справочника META НСИ"
+        if (missingFields.isEmpty()) return
 
-        val errorMessage = MessageFormat.format(
-            messageProvider[META_REQUIRED_FIELD],
-            "META NSI",
-            field
-        )
+        val operationDetails = "Валидация сообщения ИИ-агента META"
+
+        val fieldErrors = missingFields.map { field ->
+            FieldError(
+                key = field,
+                messages = listOf(
+                    MessageFormat.format(
+                        messageProvider[META_REQUIRED_FIELD],
+                        "META AI Agent",
+                        field
+                    )
+                )
+            )
+        }
+
+        val errorMessage = fieldErrors
+            .flatMap { it.messages }
+            .joinToString(", ")
 
         log.logError(
             operationDetails = operationDetails,
@@ -611,121 +550,655 @@ class MetaNsiService(
             errorCode = META_REQUIRED_FIELD,
             message = errorMessage,
             operationDetails = operationDetails,
-            fieldErrors = listOf(
-                FieldError(
-                    key = field,
-                    messages = listOf(errorMessage)
-                )
-            )
+            fieldErrors = fieldErrors
         )
     }
 }
 
-2.3. MetaAiAgentService.kt
-Добавить импорт:
-import ru.sber.prm.exception.FieldError
+package ru.sber.prm.service.meta
 
-Заменить метод validate().
+import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Propagation
+import org.springframework.transaction.annotation.Transactional
+import ru.sber.prm.entity.InitiativeMetaAiObjectEntity
+import ru.sber.prm.repository.AIAgentRepository
+import ru.sber.prm.repository.InitiativeMetaAiObjectRepository
+import ru.sber.prm.repository.meta.MetaAiAgentStateRepository
+import ru.sber.prm.service.meta.synchronization.MetaAffectedInitiativesService
+import ru.sber.prm.service.meta.synchronization.MetaAiObjectRelationService
+import ru.sber.prm.service.meta.synchronization.MetaInitiativeLookupService
+import ru.sber.prm.service.meta.synchronization.MetaLocalObjectReconciliationService
+import ru.sber.prm.service.metaaiobjects.MetaAiObjectsHistoryService
+import java.util.UUID
+
 /**
- * Проверяет обязательные технические атрибуты сообщения AI-агента META.
+ * Состояние AI-агента и его привязки до сохранения нового снимка.
  *
- * @param aiAgent входящие данные AI-агента
- * @throws AiBadRequestException при отсутствии идентификатора
- * или даты изменения записи в источнике
+ * @property agentGuid GUID AI-агента
+ * @property relationId идентификатор действующей связи
+ * @property initiativeId идентификатор связанной инициативы
+ * @property relationCrossgoal сохранённый ключ действующей связи
+ * @property agentCrossgoal CROSSGOAL предыдущего снимка
+ * @property moduleGuid GUID предыдущего модуля объекта управления
  */
-private fun validate(aiAgent: MetaAiAgentDto) {
-    val missingFields = buildList {
-        if (aiAgent.id == null) add("id")
-        if (aiAgent.dateLastChange == null) add("date_last_change")
-    }
+data class PreviousMetaAgentState(
+    val agentGuid: UUID,
+    val relationId: Long?,
+    val initiativeId: Long?,
+    val relationCrossgoal: String?,
+    val agentCrossgoal: String?,
+    val moduleGuid: UUID?
+)
 
-    if (missingFields.isEmpty()) return
-
-    val operationDetails = "Валидация сообщения ИИ-агента META"
-
-    val fieldErrors = missingFields.map { field ->
-        FieldError(
-            key = field,
-            messages = listOf(
-                MessageFormat.format(
-                    messageProvider[META_REQUIRED_FIELD],
-                    "META AI Agent",
-                    field
-                )
-            )
-        )
-    }
-
-    val errorMessage = fieldErrors
-        .flatMap { it.messages }
-        .joinToString(", ")
-
-    log.logError(
-        operationDetails = operationDetails,
-        errorMessage = errorMessage
-    )
-
-    throw AiBadRequestException(
-        errorCode = META_REQUIRED_FIELD,
-        message = errorMessage,
-        operationDetails = operationDetails,
-        fieldErrors = fieldErrors
-    )
-}
-
-2.4. MetaControlObjectService.kt
-Добавить импорт:
-import ru.sber.prm.exception.FieldError
-
-Заменить метод validate().
 /**
- * Проверяет обязательные технические атрибуты
- * входящего сообщения объекта управления ЕДАС.
+ * Причина пересчёта связей AI-агентов.
  *
- * @param controlObject входящие данные объекта управления
- * @throws AiBadRequestException при отсутствии идентификатора
- * или даты изменения записи в источнике
+ * Снятие действующей привязки допускается при обработке
+ * новой версии снимка AI согласно правилам BE-9.
  */
-private fun validate(controlObject: EdasControlObjectDto) {
-    val missingFields = buildList {
-        if (controlObject.guid == null) add("guid")
-        if (controlObject.dateLastChange == null) add("date_last_change")
-    }
+enum class MetaRecalculationReason {
+    AGENT_SNAPSHOT,
+    CONTROL_OBJECT,
+    INITIATIVE
+}
 
-    if (missingFields.isEmpty()) return
+/**
+ * Управляет синхронизацией связанных AI-объектов инициатив.
+ *
+ * Использует единый алгоритм пересчёта при изменении
+ * AI, EDAS, источников CROSSGOAL и локальных КЭ.
+ */
+@Service
+@Transactional(propagation = Propagation.MANDATORY)
+class MetaAiObjectSynchronizationService(
+    private val metaAiAgentStateRepository: MetaAiAgentStateRepository,
+    private val initiativeMetaAiObjectRepository: InitiativeMetaAiObjectRepository,
+    private val aiAgentRepository: AIAgentRepository,
+    private val metaSnapshotLockService: MetaSnapshotLockService,
+    private val initiativeLookup: MetaInitiativeLookupService,
+    private val affectedInitiatives: MetaAffectedInitiativesService,
+    private val relationService: MetaAiObjectRelationService,
+    private val reconciliationService: MetaLocalObjectReconciliationService,
+    private val metaAiObjectsHistoryService: MetaAiObjectsHistoryService
+) {
 
-    val operationDetails = "Валидация сообщения объекта управления EDAS"
+    /**
+     * Фиксирует прежнюю связь AI-агента до сохранения нового снимка.
+     *
+     * @param guid GUID AI-агента
+     * @param crossgoal CROSSGOAL предыдущего снимка
+     * @param moduleGuid GUID предыдущего модуля
+     * @return неизменяемое представление предыдущего состояния
+     */
+    fun capturePreviousState(
+        guid: UUID,
+        crossgoal: String?,
+        moduleGuid: UUID?
+    ): PreviousMetaAgentState {
+        metaSnapshotLockService.lockSynchronization()
 
-    val fieldErrors = missingFields.map { field ->
-        FieldError(
-            key = field,
-            messages = listOf(
-                MessageFormat.format(
-                    messageProvider[META_REQUIRED_FIELD],
-                    "EDAS",
-                    field
-                )
-            )
+        val relation = findActiveRelation(guid)
+
+        return PreviousMetaAgentState(
+            agentGuid = guid,
+            relationId = relation?.id,
+            initiativeId = relation?.initiative?.id,
+            relationCrossgoal = relation?.crossgoal,
+            agentCrossgoal = crossgoal,
+            moduleGuid = moduleGuid
         )
     }
 
-    val errorMessage = fieldErrors
-        .flatMap { it.messages }
-        .joinToString(", ")
+    /**
+     * Пересчитывает прежнюю и целевую инициативы
+     * после принятия новой версии AI-агента.
+     */
+    fun synchronizeByMetaAgentId(
+        metaAgentGuid: UUID,
+        previous: PreviousMetaAgentState,
+        reason: MetaRecalculationReason
+    ): Set<Long> {
+        require(
+            previous.agentGuid == metaAgentGuid &&
+                reason == MetaRecalculationReason.AGENT_SNAPSHOT
+        )
 
-    log.logError(
-        operationDetails = operationDetails,
-        errorMessage = errorMessage
-    )
+        metaSnapshotLockService.lockSynchronization()
 
-    throw AiBadRequestException(
-        errorCode = META_REQUIRED_FIELD,
-        message = errorMessage,
-        operationDetails = operationDetails,
-        fieldErrors = fieldErrors
-    )
+        return synchronizeAgents(
+            guids = listOf(metaAgentGuid),
+            reason = reason,
+            previous = previous
+        )
+    }
+
+    /**
+     * Пересчитывает агентов объекта управления EDAS
+     * с сохранением действующих привязок.
+     */
+    fun synchronizeByControlObjectGuid(
+        controlObjectGuid: UUID
+    ): Set<Long> =
+        synchronizeByControlObjectGuid(controlObjectGuid, emptySet())
+
+    /**
+     * Пересчитывает связанных агентов и инициативы,
+     * содержащие локальные КЭ объекта управления.
+     */
+    fun synchronizeByControlObjectGuid(
+        controlObjectGuid: UUID,
+        affectedInitiativeIds: Set<Long>
+    ): Set<Long> {
+        metaSnapshotLockService.lockSynchronization()
+
+        val agents = metaAiAgentStateRepository
+            .findAllByModuleControlObjectId(controlObjectGuid)
+
+        val guids = agents
+            .map { it.metaAgentGuid }
+            .distinct()
+            .sorted()
+
+        return synchronizeAgents(
+            guids = guids,
+            reason = MetaRecalculationReason.CONTROL_OBJECT,
+            initialIds = affectedInitiativeIds
+        )
+    }
+
+    /** Повторяет поиск соответствий по указанным ключам CROSSGOAL. */
+    fun synchronizeByCrossgoals(
+        crossgoals: Set<String>
+    ): Set<Long> {
+        metaSnapshotLockService.lockSynchronization()
+
+        val guids = initiativeLookup.findAgentsByKeys(crossgoals)
+
+        return synchronizeAgents(
+            guids,
+            MetaRecalculationReason.INITIATIVE
+        )
+    }
+
+    /**
+     * Пересчитывает связи инициативы после изменения
+     * локальных КЭ или данных Jira.
+     */
+    fun synchronizeByInitiative(
+        initiativeId: Long,
+        crossgoals: Set<String>
+    ): Set<Long> {
+        metaSnapshotLockService.lockSynchronization()
+
+        return synchronizeInitiative(initiativeId, crossgoals)
+    }
+
+    /**
+     * Выполняет изменение источников CROSSGOAL и пересчитывает
+     * связи по предыдущему и актуальному ключам инициативы.
+     *
+     * Используется при изменении jira_issue или agent_jira_url.
+     * Изменение данных и запись истории выполняются в одной транзакции.
+     */
+    fun <T> updateCrossgoalSources(
+        initiativeId: Long,
+        change: () -> T
+    ): T {
+        metaSnapshotLockService.lockSynchronization()
+
+        val previousCrossgoal = initiativeLookup
+            .resolveEffectiveCrossgoal(initiativeId)
+
+        val result = change()
+
+        initiativeMetaAiObjectRepository.flush()
+
+        val currentCrossgoal = initiativeLookup
+            .resolveEffectiveCrossgoal(initiativeId)
+
+        val crossgoals = setOfNotNull(
+            previousCrossgoal,
+            currentCrossgoal
+        )
+
+        val affectedInitiativeIds = affectedInitiatives.findByInitiative(
+            initiativeId,
+            crossgoals
+        )
+
+        val before = metaAiObjectsHistoryService.captureVisibleState(
+            affectedInitiativeIds
+        )
+
+        synchronizeInitiative(initiativeId, crossgoals)
+
+        metaAiObjectsHistoryService.writeMetaSyncEvents(
+            before,
+            affectedInitiativeIds
+        )
+
+        return result
+    }
+
+    /** Возвращает инициативы, затронутые изменением агента META. */
+    fun affectedByAi(
+        guid: UUID,
+        crossgoal: String?
+    ): Set<Long> =
+        affectedInitiatives.findByAgent(guid, crossgoal)
+
+    /** Возвращает инициативы, затронутые изменением EDAS. */
+    fun affectedByEdas(
+        guid: UUID,
+        ciSolutions: Set<String>
+    ): Set<Long> =
+        affectedInitiatives.findByControlObject(guid, ciSolutions)
+
+    /** Возвращает действующие и потенциальные связи инициативы. */
+    fun affectedByInitiative(
+        initiativeId: Long,
+        crossgoals: Set<String>
+    ): Set<Long> =
+        affectedInitiatives.findByInitiative(initiativeId, crossgoals)
+
+    /** Определяет актуальный CROSSGOAL инициативы. */
+    @Transactional(readOnly = true)
+    fun resolveEffectiveCrossgoal(initiativeId: Long): String? =
+        initiativeLookup.resolveEffectiveCrossgoal(initiativeId)
+
+    /**
+     * Находит связанных и потенциальных AI-агентов инициативы
+     * и пересчитывает их связи.
+     */
+    private fun synchronizeInitiative(
+        initiativeId: Long,
+        crossgoals: Set<String>
+    ): Set<Long> {
+        val activeGuids = initiativeMetaAiObjectRepository
+            .findActiveMetaAgentGuidsByInitiativeId(initiativeId)
+
+        val currentCrossgoal = initiativeLookup
+            .resolveEffectiveCrossgoal(initiativeId)
+
+        val candidateGuids = initiativeLookup.findAgentsByKeys(
+            crossgoals + listOfNotNull(currentCrossgoal)
+        )
+
+        val guids = (activeGuids + candidateGuids)
+            .distinct()
+            .sorted()
+
+        return synchronizeAgents(
+            guids = guids,
+            reason = MetaRecalculationReason.INITIATIVE,
+            initialIds = setOf(initiativeId)
+        )
+    }
+
+    /**
+     * Пересчитывает связи всех переданных AI-агентов,
+     * после чего выполняет согласование локальных строк.
+     */
+    private fun synchronizeAgents(
+        guids: List<UUID>,
+        reason: MetaRecalculationReason,
+        initialIds: Set<Long> = emptySet(),
+        previous: PreviousMetaAgentState? = null
+    ): Set<Long> {
+        val affectedInitiativeIds = initialIds.toMutableSet()
+
+        for (guid in guids) {
+            synchronizeAgent(
+                guid,
+                reason,
+                affectedInitiativeIds,
+                previous
+            )
+        }
+
+        reconciliationService.reconcileInitiatives(
+            affectedInitiativeIds
+        )
+
+        return affectedInitiativeIds
+    }
+
+    /**
+     * Обновляет действующую связь либо создаёт новую
+     * при однозначном совпадении CROSSGOAL.
+     *
+     * Снимает привязку только при получении новой версии AI,
+     * если CROSSGOAL отличается от сохранённого ключа связи
+     * либо отсутствует.
+     */
+    private fun synchronizeAgent(
+        guid: UUID,
+        reason: MetaRecalculationReason,
+        affected: MutableSet<Long>,
+        previous: PreviousMetaAgentState?
+    ) {
+        val agent = metaAiAgentStateRepository
+            .findById(guid)
+            .orElse(null)
+            ?: return
+
+        val crossgoal = MetaAiObjectCrossgoalResolver
+            .normalize(agent.crossgoal)
+
+        val relation = findActiveRelation(guid)
+
+        if (previous != null) {
+            check(
+                previous.relationId == relation?.id &&
+                    previous.initiativeId == relation?.initiative?.id
+            ) {
+                "Привязка META изменилась во время пересчёта"
+            }
+
+            previous.initiativeId?.let(affected::add)
+        }
+
+        if (relation != null) {
+            val initiative = requireNotNull(relation.initiative)
+
+            aiAgentRepository.findByIdForUpdate(initiative.id)
+
+            affected.add(initiative.id)
+
+            val previousKey = MetaAiObjectCrossgoalResolver.normalize(
+                previous?.relationCrossgoal ?: relation.crossgoal
+            )
+
+            val canRelease =
+                reason == MetaRecalculationReason.AGENT_SNAPSHOT &&
+                    (crossgoal == null || crossgoal != previousKey)
+
+            if (!canRelease) {
+                relationService.updateRelation(
+                    relation,
+                    initiative,
+                    agent,
+                    requireNotNull(relation.crossgoal)
+                )
+
+                return
+            }
+
+            relationService.releaseRelation(relation)
+
+            initiativeMetaAiObjectRepository.flush()
+        }
+
+        if (crossgoal == null) return
+
+        val initiativeId = initiativeLookup
+            .findInitiativeId(crossgoal)
+            ?: return
+
+        val initiative = aiAgentRepository
+            .findByIdForUpdate(initiativeId)
+            ?.takeIf { it.disabled != true }
+            ?: return
+
+        affected.add(initiativeId)
+
+        relationService.createAutomaticRelation(
+            initiative,
+            agent,
+            crossgoal
+        )
+    }
+
+    /**
+     * Возвращает единственную действующую связь AI-агента.
+     *
+     * При нарушении уникальности прерывает обработку
+     * с откатом текущей транзакции.
+     */
+    private fun findActiveRelation(
+        guid: UUID
+    ): InitiativeMetaAiObjectEntity? {
+        val activeRelations = initiativeMetaAiObjectRepository
+            .findAllByMetaAgentGuid(guid)
+            .filter { it.isActive }
+
+        check(activeRelations.size <= 1) {
+            "Для GUID $guid найдено несколько активных связей"
+        }
+
+        return activeRelations.singleOrNull()
+    }
 }
 
+package ru.sber.prm.service.meta
+
+import org.slf4j.LoggerFactory
+import org.springframework.boot.context.event.ApplicationReadyEvent
+import org.springframework.context.ApplicationEventPublisher
+import org.springframework.context.event.EventListener
+import org.springframework.stereotype.Service
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
+import ru.sber.prm.client.meta.InternalMetaInitialLoadFeignClient
+import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSyncStatus
+
+/**
+ * Определяет статус локальной строки AI-объекта
+ * с учётом состояния первоначальной загрузки META.
+ *
+ * Получает актуальное состояние из prm-integr.
+ * Кэширует подтверждённое завершение первоначальной загрузки.
+ */
+@Service
+class MetaLocalSyncStatusResolver(
+    private val integr: InternalMetaInitialLoadFeignClient,
+    private val publisher: ApplicationEventPublisher
+) {
+
+    private val log = LoggerFactory.getLogger(javaClass)
+
+    @Volatile
+    private var completed = false
+
+    /**
+     * Фиксирует завершение первоначальной загрузки
+     * после успешной транзакции пересчёта локальных строк.
+     */
+    fun confirmCompletion() {
+        completed = true
+    }
+
+    /**
+     * Проверяет состояние первоначальной загрузки при запуске приложения.
+     *
+     * Обеспечивает восстановление оставшихся PENDING_SYNC
+     * после перезапуска AI Backend.
+     */
+    @EventListener(ApplicationReadyEvent::class)
+    fun onReady() {
+        if (completed || !readStatus()) return
+
+        try {
+            publisher.publishEvent(MetaLoadConfirmed())
+        } catch (ex: RuntimeException) {
+            log.warn(
+                "META initial load recovery failed: {}",
+                ex.javaClass.simpleName
+            )
+        }
+    }
+
+    /**
+     * Определяет статус локальной строки, для которой
+     * пока отсутствует соответствующий AI-агент META.
+     *
+     * Выполняет максимум один запрос состояния
+     * в рамках текущей транзакции.
+     *
+     * @return PENDING_SYNC до завершения первоначальной загрузки
+     * или NOT_FOUND_IN_META после её завершения
+     */
+    fun resolve(): InitiativeMetaAiObjectSyncStatus {
+        if (completed) {
+            return InitiativeMetaAiObjectSyncStatus.NOT_FOUND_IN_META
+        }
+
+        val transaction =
+            TransactionSynchronizationManager.isSynchronizationActive() &&
+                TransactionSynchronizationManager.isActualTransactionActive()
+
+        val known = if (transaction) {
+            TransactionSynchronizationManager.getSynchronizations()
+                .filterIsInstance<StatusInTransaction>()
+                .firstOrNull()
+                ?.ready
+        } else {
+            null
+        }
+
+        val ready = known ?: readStatus().also {
+            if (transaction) {
+                TransactionSynchronizationManager.registerSynchronization(
+                    StatusInTransaction(it)
+                )
+            }
+
+            if (it) {
+                publisher.publishEvent(MetaLoadConfirmed())
+            }
+        }
+
+        return if (ready) {
+            InitiativeMetaAiObjectSyncStatus.NOT_FOUND_IN_META
+        } else {
+            InitiativeMetaAiObjectSyncStatus.PENDING_SYNC
+        }
+    }
+
+    /**
+     * Получает состояние первоначальной загрузки из prm-integr.
+     *
+     * При временной недоступности сохраняет возможность
+     * повторной проверки при следующем обращении.
+     */
+    private fun readStatus(): Boolean =
+        try {
+            integr.isInitialLoadComplete()
+        } catch (ex: RuntimeException) {
+            log.warn(
+                "META initial load status unknown: {}",
+                ex.javaClass.simpleName
+            )
+
+            false
+        }
+
+    /** Хранит результат проверки в пределах одной транзакции. */
+    private class StatusInTransaction(
+        val ready: Boolean
+    ) : TransactionSynchronization
+}
+
+/** Событие подтверждения завершения первоначальной загрузки META. */
+class MetaLoadConfirmed
+
+package ru.sber.prm.service.meta
+
+import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Isolation
+import org.springframework.transaction.annotation.Propagation
+import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.event.TransactionalEventListener
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
+import ru.sber.prm.entity.InitiativeAiObjectHistoryEntity
+import ru.sber.prm.entity.enums.InitiativeAiObjectEventType
+import ru.sber.prm.repository.AIAgentRepository
+import ru.sber.prm.repository.InitiativeAiObjectHistoryRepository
+import ru.sber.prm.repository.InitiativeMetaAiObjectRepository
+import java.time.LocalDateTime
+
+/**
+ * Обрабатывает завершение первоначальной загрузки META.
+ *
+ * Переводит действующие локальные строки без AI-агента
+ * из PENDING_SYNC в NOT_FOUND_IN_META.
+ *
+ * Регистрирует по одному событию META_SYNC на каждую
+ * инициативу с количеством изменённых строк.
+ */
+@Service
+class MetaInitialLoadCompletionService(
+    private val lockService: MetaSnapshotLockService,
+    private val localSyncStatusResolver: MetaLocalSyncStatusResolver,
+    private val objectRepository: InitiativeMetaAiObjectRepository,
+    private val aiAgentRepository: AIAgentRepository,
+    private val historyRepository: InitiativeAiObjectHistoryRepository
+) {
+
+    /**
+     * Выполняет восстановление статусов после получения подтверждения
+     * о завершении первоначальной загрузки из prm-integr.
+     *
+     * При наличии текущей транзакции запускает пересчёт после её commit.
+     * При запуске приложения выполняет пересчёт сразу.
+     */
+    @TransactionalEventListener(
+        classes = [MetaLoadConfirmed::class],
+        fallbackExecution = true
+    )
+    @Transactional(
+        propagation = Propagation.REQUIRES_NEW,
+        isolation = Isolation.READ_COMMITTED
+    )
+    fun recoverPending() {
+        completeInitialLoad()
+    }
+
+    /**
+     * Завершает ожидание META у оставшихся локальных строк.
+     *
+     * Обновление статусов и регистрация истории выполняются
+     * атомарно под общей блокировкой синхронизации.
+     *
+     * Повторный вызов не создаёт дублирующих событий истории.
+     */
+    @Transactional(
+        isolation = Isolation.READ_COMMITTED,
+        rollbackFor = [Exception::class]
+    )
+    fun completeInitialLoad() {
+        lockService.lockSynchronization()
+
+        val now = LocalDateTime.now()
+
+        val changes = objectRepository.completePendingSync(now)
+
+        if (changes.isNotEmpty()) {
+            historyRepository.saveAll(
+                changes.map { change ->
+                    InitiativeAiObjectHistoryEntity(
+                        initiative = aiAgentRepository.getReferenceById(
+                            change.initiativeId
+                        ),
+                        eventType = InitiativeAiObjectEventType.META_SYNC,
+                        changedObjectsCount = change.changedCount,
+                        createdAt = now
+                    )
+                }
+            )
+        }
+
+        TransactionSynchronizationManager.registerSynchronization(
+            object : TransactionSynchronization {
+
+                override fun afterCommit() {
+                    localSyncStatusResolver.confirmCompletion()
+                }
+            }
+        )
+    }
+}
 
 
 ```
