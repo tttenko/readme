@@ -1,1279 +1,730 @@
 ```java
 
-1.1. PrmAiBackendFeignClient.kt
-Заменить существующий класс.
-package ru.sber.prm.sdex.client.meta.feign
-
-import com.fasterxml.jackson.databind.node.ObjectNode
-import org.springframework.cloud.openfeign.FeignClient
-import org.springframework.http.MediaType
-import org.springframework.web.bind.annotation.PostMapping
-import org.springframework.web.bind.annotation.RequestBody
-import ru.sber.prm.sdex.client.meta.config.PrmAiBackendFeignClientConfiguration
-
-/**
- * Клиент взаимодействия с AI Backend для синхронизации данных META.
- */
-@FeignClient(
-    name = "prm-ai-backend",
-    url = "\${subsystems.prm-ai-backend.base-url}",
-    configuration = [PrmAiBackendFeignClientConfiguration::class]
-)
-interface PrmAiBackendFeignClient {
-
-    /**
-     * Передаёт сведения об объекте управления ЕДАС.
-     *
-     * @param request содержимое сообщения Kafka
-     */
-    @PostMapping(
-        value = ["/internal/v1/meta/edas/control-objects"],
-        consumes = [MediaType.APPLICATION_JSON_VALUE]
-    )
-    fun receiveEdasControlObject(@RequestBody request: ObjectNode)
-
-    /**
-     * Передаёт элемент нормативно-справочной информации META.
-     *
-     * @param request содержимое сообщения Kafka
-     */
-    @PostMapping(
-        value = ["/internal/v1/meta/nsi/items"],
-        consumes = [MediaType.APPLICATION_JSON_VALUE]
-    )
-    fun receiveMetaNsiItem(@RequestBody request: ObjectNode)
-
-    /**
-     * Передаёт сведения об AI-агенте META.
-     *
-     * @param request содержимое сообщения Kafka
-     */
-    @PostMapping(
-        value = ["/internal/v1/meta/ai-agents"],
-        consumes = [MediaType.APPLICATION_JSON_VALUE]
-    )
-    fun receiveMetaAiAgent(@RequestBody request: ObjectNode)
-
-    /**
-     * Уведомляет AI Backend о завершении первоначальной загрузки
-     * данных по всем трём топикам META.
-     */
-    @PostMapping("/internal/v1/meta/initial-load/complete")
-    fun completeInitialLoad()
-}
-
-1.2. MetaPartitionProgress.kt
-Заменить существующий класс.
 package ru.sber.prm.sdex.kafka.meta
 
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
+import feign.FeignException
+import feign.RetryableException
 import org.apache.kafka.clients.consumer.Consumer
 import org.apache.kafka.common.TopicPartition
 import org.slf4j.LoggerFactory
-import org.springframework.beans.factory.DisposableBean
-import org.springframework.context.ApplicationListener
-import org.springframework.core.env.Environment
+import org.springframework.beans.factory.annotation.Value
+import org.springframework.dao.DataAccessException
 import org.springframework.kafka.event.ListenerContainerIdleEvent
+import org.springframework.kafka.support.Acknowledgment
+import org.springframework.kafka.support.KafkaHeaders
+import org.springframework.kafka.support.KafkaNull
+import org.springframework.messaging.Message
+import org.springframework.retry.support.RetryTemplate
 import org.springframework.stereotype.Component
-import ru.sber.prm.sdex.client.meta.feign.PrmAiBackendFeignClient
+import org.springframework.transaction.TransactionException
 import ru.sber.prm.sdex.service.meta.MetaIntegrationStorageService
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.io.IOException
+import java.time.Duration
 
 /**
- * Контролирует завершение первоначальной загрузки данных META.
+ * Обрабатывает входящие Kafka-сообщения интеграции с META.
  *
- * Отслеживает достижение первоначальных границ всех партиций трёх топиков,
- * обновляет подтверждённые offsets и уведомляет AI Backend
- * о завершении первоначальной загрузки.
+ * Выполняет десериализацию, исключение запрещённых атрибутов,
+ * передачу данных в AI Backend и повторную обработку временных ошибок.
+ *
+ * Подтверждает Kafka offset после успешной обработки сообщения
+ * или сохранения окончательной ошибки в журнале интеграции.
  */
 @Component
-class MetaPartitionProgress(
+class MetaKafkaMessageProcessor(
+    private val objectMapper: ObjectMapper,
     private val storage: MetaIntegrationStorageService,
-    private val environment: Environment,
-    private val backend: PrmAiBackendFeignClient
-) : ApplicationListener<ListenerContainerIdleEvent>, DisposableBean {
+    private val progress: MetaPartitionProgress,
+    @Value("\${meta.kafka.retry.max-attempts:4}") maxAttempts: Int,
+    @Value("\${meta.kafka.retry.interval-ms:1000}") intervalMs: Long
+) {
 
     private val log = LoggerFactory.getLogger(javaClass)
 
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "meta-initial-load")
-    }
+    private val reader = objectMapper.reader()
+        .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
 
-    private val failedOffsets = ConcurrentHashMap.newKeySet<Pair<String, TopicPartition>>()
-    private val retry = AtomicBoolean(false)
-
-    /** Признак успешного уведомления AI Backend в рамках текущего экземпляра приложения. */
-    private var notified = false
-
-    /** Полный состав ожидаемых партиций по группам потребителей и топикам. */
-    @Volatile
-    private var expected: Map<Pair<String, String>, Set<Int>> = emptyMap()
+    private val retry = RetryTemplate.builder()
+        .maxAttempts(maxAttempts)
+        .fixedBackoff(intervalMs)
+        .retryOn(TemporaryFailure::class.java)
+        .build()
 
     /**
-     * Получает полный состав партиций всех трёх топиков META
-     * и инициирует проверку завершения первоначальной загрузки.
+     * Обрабатывает Kafka-сообщение в потоке потребителя.
      *
-     * Вызывается после назначения партиций Kafka, включая повторное
-     * назначение при перезапуске приложения или ребалансировке.
+     * При успешной обработке закрывает ранее зарегистрированную ошибку.
+     * При окончательной ошибке сохраняет диагностические данные в БД.
      *
-     * @param consumer текущий Kafka Consumer
+     * @param message входящее сообщение Kafka
+     * @param source источник данных META
+     * @param sender функция передачи сообщения в AI Backend
      */
-    fun reportInitialLoad(consumer: Consumer<*, *>) {
-        try {
-            val partitions = BINDINGS.associate { binding ->
-                val prefix = "spring.cloud.stream.bindings.$binding"
+    fun process(
+        message: Message<*>,
+        source: MetaMessageSource,
+        sender: (ObjectNode) -> Unit
+    ) {
+        val headers = message.headers
 
-                val group = environment.getRequiredProperty("$prefix.group")
-                val topic = environment.getRequiredProperty("$prefix.destination")
+        val topic = requireNotNull(headers[KafkaHeaders.RECEIVED_TOPIC] as? String)
+        val partition = requireNotNull(headers[KafkaHeaders.RECEIVED_PARTITION] as? Int)
+        val offset = requireNotNull(headers[KafkaHeaders.OFFSET] as? Long)
+        val consumer = requireNotNull(headers[KafkaHeaders.CONSUMER] as? Consumer<*, *>)
+        val ack = requireNotNull(headers[KafkaHeaders.ACKNOWLEDGMENT] as? Acknowledgment)
 
-                val partitionNumbers = consumer.partitionsFor(topic)
-                    .map { it.partition() }
-                    .toSet()
-
-                (group to topic) to partitionNumbers
-            }
-
-            check(partitions.size == BINDINGS.size && partitions.values.none { it.isEmpty() })
-
-            expected = partitions
-
-            checkCompletion()
-        } catch (ex: RuntimeException) {
-            expected = emptyMap()
-
-            log.warn("META partition metadata unavailable", ex)
-        }
-    }
-
-    /**
-     * Обновляет подтверждённый offset партиции после успешного ACK.
-     *
-     * При достижении первоначальной границы партиции инициирует
-     * проверку завершения загрузки по всем топикам META.
-     *
-     * @param consumer текущий Kafka Consumer
-     * @param group наименование группы потребителей
-     * @param partition обработанная партиция Kafka
-     */
-    fun afterAck(consumer: Consumer<*, *>, group: String, partition: TopicPartition) {
-        try {
-            val offset = checkNotNull(
-                consumer.committed(setOf(partition))[partition]?.offset()
-            )
-
-            val reached = storage.updateCommittedOffset(
-                consumerName = group,
-                topic = partition.topic(),
-                partition = partition.partition(),
-                committedOffset = offset
-            )
-
-            val recovered = failedOffsets.remove(group to partition)
-
-            when {
-                expected.isEmpty() -> reportInitialLoad(consumer)
-                reached || recovered || retry.getAndSet(false) -> checkCompletion()
-            }
-        } catch (ex: RuntimeException) {
-            failedOffsets.add(group to partition)
-
-            log.warn("Cannot save META offset for {} / {}", group, partition, ex)
-        }
-    }
-
-    /**
-     * Проверяет завершение первоначальной загрузки по всем ожидаемым
-     * партициям META, включая партиции других экземпляров приложения.
-     *
-     * @return true, если достигнуты первоначальные границы всех партиций
-     */
-    fun isInitialLoadComplete(): Boolean {
-        val partitions = expected
-
-        return partitions.isNotEmpty() && storage.isInitialLoadComplete(partitions)
-    }
-
-    /**
-     * Передаёт проверку завершения загрузки в выделенный поток.
-     */
-    private fun checkCompletion() {
-        try {
-            executor.execute { notifyIfReady() }
-        } catch (ex: RejectedExecutionException) {
-            log.warn("META executor is shutting down", ex)
-        }
-    }
-
-    /**
-     * Проверяет готовность первоначальной загрузки и уведомляет AI Backend.
-     *
-     * После успешного уведомления повторные вызовы пропускаются
-     * в рамках текущего экземпляра приложения.
-     *
-     * При ошибке сохраняется необходимость повторного вызова.
-     */
-    private fun notifyIfReady() {
-        if (notified) return
-
-        try {
-            if (!isInitialLoadComplete()) return
-
-            backend.completeInitialLoad()
-
-            notified = true
-            retry.set(false)
-
-            log.info("META initial load completed successfully")
-        } catch (ex: RuntimeException) {
-            retry.set(true)
-
-            log.warn("META completion check failed: {}", ex.javaClass.simpleName)
-        }
-    }
-
-    /**
-     * Обеспечивает синхронную обработку события в потоке Kafka Consumer.
-     */
-    override fun supportsAsyncExecution(): Boolean = false
-
-    /**
-     * Повторяет незавершённые операции при отсутствии новых сообщений Kafka.
-     *
-     * Восстанавливает метаданные партиций, повторяет сохранение
-     * подтверждённых offsets и уведомление AI Backend после ошибок.
-     *
-     * @param event событие простоя Kafka-контейнера
-     */
-    override fun onApplicationEvent(event: ListenerContainerIdleEvent) {
-        if (failedOffsets.isEmpty() && expected.isNotEmpty() && !retry.get()) return
-
-        val consumer = event.consumer ?: return
         val group = consumer.groupMetadata().groupId()
 
-        if (BINDINGS.none { environment.getProperty("spring.cloud.stream.bindings.$it.group") == group }) {
+        val failure = forward(message.payload, source, sender)
+
+        try {
+            if (failure == null) {
+                storage.markResolved(group, topic, partition, offset)
+            } else {
+                storage.saveError(
+                    consumerName = group,
+                    topic = topic,
+                    partition = partition,
+                    offset = offset,
+                    recordKey = (headers[KafkaHeaders.RECEIVED_KEY] as? String)
+                        ?.takeIf { UUID_KEY.matches(it) },
+                    retryCount = failure.attempts,
+                    errorCode = failure.code,
+                    errorDescription = failure.description,
+                    payload = failure.payload
+                )
+
+                log.warn(
+                    "META consumerName={} topic={} partition={} offset={} attempts={} code={} reason={}",
+                    group,
+                    topic,
+                    partition,
+                    offset,
+                    failure.attempts,
+                    failure.code,
+                    failure.description
+                )
+            }
+        } catch (ex: RuntimeException) {
+            if (ex !is DataAccessException && ex !is TransactionException) throw ex
+
+            log.error(
+                "META storage failure consumerName={} topic={} partition={} offset={} type={}",
+                group,
+                topic,
+                partition,
+                offset,
+                ex.javaClass.simpleName
+            )
+
+            ack.nack(Duration.ofSeconds(5))
+
             return
         }
 
-        if (expected.isEmpty()) {
-            reportInitialLoad(consumer)
-        } else if (retry.getAndSet(false)) {
-            checkCompletion()
-        }
+        ack.acknowledge()
 
-        consumer.assignment()
-            .filter { (group to it) in failedOffsets }
-            .forEach { afterAck(consumer, group, it) }
+        progress.afterAck(consumer, group, TopicPartition(topic, partition))
     }
 
     /**
-     * Завершает работу выделенного потока при остановке приложения.
+     * Десериализует входящее сообщение и передаёт его в AI Backend.
+     *
+     * Исключает атрибуты К2 до передачи и сохранения диагностических данных.
+     * Пропускает сообщения НСИ из необрабатываемых справочников.
+     *
+     * @param raw исходное содержимое Kafka-сообщения
+     * @param source источник данных META
+     * @param sender функция передачи сообщения в AI Backend
+     * @return окончательная ошибка или null при успешной обработке
      */
-    override fun destroy() {
-        executor.shutdown()
+    private fun forward(
+        raw: Any,
+        source: MetaMessageSource,
+        sender: (ObjectNode) -> Unit
+    ): Failure? {
+        if (raw is KafkaNull) {
+            return Failure(
+                code = "INVALID_PAYLOAD",
+                description = "Пустое сообщение META"
+            )
+        }
 
-        try {
-            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
-                executor.shutdownNow()
+        if (raw !is ByteArray) {
+            return Failure(
+                code = "INVALID_PAYLOAD",
+                description = "Ожидался ByteArray, получен ${raw.javaClass.simpleName}"
+            )
+        }
+
+        val payload = try {
+            reader.readTree(raw)
+        } catch (ex: IOException) {
+            return Failure(
+                code = "INVALID_JSON",
+                description = "Некорректный JSON, байт=${raw.size}, тип=${ex.javaClass.simpleName}"
+            )
+        }
+
+        if (payload !is ObjectNode) {
+            return Failure(
+                code = "INVALID_PAYLOAD",
+                description = "Ожидался JSON-объект, байт=${raw.size}"
+            )
+        }
+
+        for (field in source.excludedFields) {
+            payload.remove(field)
+        }
+
+        if (source == MetaMessageSource.NSI) {
+            val directory = payload.get("directory")?.textValue()
+
+            if (!directory.isNullOrBlank() && directory !in NSI_DIRECTORIES) {
+                return null
             }
-        } catch (ex: InterruptedException) {
-            executor.shutdownNow()
-            Thread.currentThread().interrupt()
+        }
+
+        val result = try {
+            retry.execute<Failure?, RuntimeException> { context ->
+                val attempt = context.retryCount + 1
+
+                try {
+                    sender(payload)
+
+                    null
+                } catch (ex: FeignException) {
+                    val status = ex.status()
+                    val connection = ex is RetryableException && status == -1
+
+                    if (!connection && status !in 400..599) throw ex
+
+                    val failure = if (connection) {
+                        Failure(
+                            code = "FEIGN_CONNECTION_ERROR",
+                            description = "Ошибка соединения с AI Backend",
+                            attempts = attempt
+                        )
+                    } else {
+                        backendFailure(ex, source, attempt)
+                    }
+
+                    if (connection || status in TEMPORARY_STATUSES) {
+                        throw TemporaryFailure(failure)
+                    }
+
+                    failure
+                }
+            }
+        } catch (ex: TemporaryFailure) {
+            ex.failure
+        }
+
+        return result?.let {
+            it.copy(payload = objectMapper.writeValueAsBytes(payload))
         }
     }
 
-    companion object {
+    /**
+     * Формирует описание ошибки на основании ответа AiErrorDetails.
+     *
+     * Извлекает технический код ошибки и разрешённые наименования полей.
+     * Исключает произвольные значения входных данных, содержимое ответа
+     * и stack trace из диагностического описания.
+     *
+     * @param ex исключение Feign-клиента
+     * @param source источник данных META
+     * @param attempt номер попытки обработки
+     * @return сведения для регистрации ошибки интеграции
+     */
+    private fun backendFailure(
+        ex: FeignException,
+        source: MetaMessageSource,
+        attempt: Int
+    ): Failure {
+        val status = ex.status()
 
-        /** Привязки Kafka Consumer, участвующие в первоначальной загрузке META. */
-        val BINDINGS = setOf(
-            "edasControlObjectConsumer-in-0",
-            "metaNsiItemConsumer-in-0",
-            "metaAiAgentConsumer-in-0"
+        val error = try {
+            val body = ex.responseBody().orElse(null)
+
+            if (body != null && body.remaining() in 1..65536) {
+                val bytes = ByteArray(body.remaining())
+
+                body.duplicate().get(bytes)
+
+                reader.readTree(bytes) as? ObjectNode
+            } else {
+                null
+            }
+        } catch (ex: IOException) {
+            null
+        }
+
+        val code = error?.get("errorCode")
+            ?.textValue()
+            ?.takeIf { ERROR_CODE.matches(it) }
+            ?: "FEIGN_$status"
+
+        val fields = error?.get("fieldErrors")
+            ?.takeIf { it.isArray }
+            ?.mapNotNull { it.get("key")?.textValue() }
+            ?.filter { it in VALIDATION_FIELDS }
+            ?.distinct()
+            .orEmpty()
+
+        val reason = when {
+            fields.isNotEmpty() -> "Ошибка валидации полей: ${fields.joinToString()}"
+            code == "META_INVALID_PAYLOAD" -> "Некорректный формат данных META"
+            status == 400 -> "Некорректные данные запроса"
+            status == 401 || status == 403 -> "Ошибка межсервисного доступа"
+            status == 404 -> "Ресурс не найден"
+            status == 429 -> "Превышен лимит запросов"
+            status >= 500 -> "Ошибка обработки в AI Backend или шлюзе"
+            else -> "Запрос отклонён"
+        }
+
+        return Failure(
+            code = code,
+            description = "$source, AI Backend HTTP $status. $reason",
+            attempts = attempt
         )
     }
-}
-
-1.3. MetaKafkaConsumerConfiguration.kt
-Заменить существующий класс.
-package ru.sber.prm.sdex.client.meta.config
-
-import org.apache.kafka.common.TopicPartition
-import org.springframework.cloud.stream.binder.kafka.KafkaBindingRebalanceListener
-import org.springframework.context.annotation.Bean
-import org.springframework.context.annotation.Configuration
-import org.springframework.kafka.listener.CommonContainerStoppingErrorHandler
-import org.springframework.kafka.listener.CommonErrorHandler
-import org.springframework.messaging.Message
-import ru.sber.prm.sdex.client.meta.feign.PrmAiBackendFeignClient
-import ru.sber.prm.sdex.kafka.meta.MetaKafkaMessageProcessor
-import ru.sber.prm.sdex.kafka.meta.MetaMessageSource
-import ru.sber.prm.sdex.kafka.meta.MetaPartitionProgress
-import ru.sber.prm.sdex.service.meta.MetaIntegrationStorageService
-import java.util.function.Consumer
-
-/**
- * Конфигурация потребителей Kafka для интеграции с META.
- *
- * Регистрирует обработчики сообщений AI, ЕДАС и НСИ,
- * обработчик назначения партиций и обработчик непредвиденных ошибок.
- */
-@Configuration
-class MetaKafkaConsumerConfiguration(
-    private val metaKafkaMessageProcessor: MetaKafkaMessageProcessor,
-    private val prmAiBackendFeignClient: PrmAiBackendFeignClient,
-    private val progress: MetaPartitionProgress,
-    private val metaIntegrationStorageService: MetaIntegrationStorageService
-) {
 
     /**
-     * Регистрирует потребителя сообщений об объектах управления ЕДАС.
-     */
-    @Bean
-    fun edasControlObjectConsumer(): Consumer<Message<*>> =
-        Consumer { message ->
-            metaKafkaMessageProcessor.process(
-                message,
-                MetaMessageSource.EDAS,
-                prmAiBackendFeignClient::receiveEdasControlObject
-            )
-        }
-
-    /**
-     * Регистрирует потребителя сообщений нормативно-справочной информации META.
-     */
-    @Bean
-    fun metaNsiItemConsumer(): Consumer<Message<*>> =
-        Consumer { message ->
-            metaKafkaMessageProcessor.process(
-                message,
-                MetaMessageSource.NSI,
-                prmAiBackendFeignClient::receiveMetaNsiItem
-            )
-        }
-
-    /**
-     * Регистрирует потребителя сообщений об AI-агентах META.
-     */
-    @Bean
-    fun metaAiAgentConsumer(): Consumer<Message<*>> =
-        Consumer { message ->
-            metaKafkaMessageProcessor.process(
-                message,
-                MetaMessageSource.AI,
-                prmAiBackendFeignClient::receiveMetaAiAgent
-            )
-        }
-
-    /**
-     * Регистрирует обработчик назначения партиций Kafka
-     * для контроля первоначальной загрузки данных META.
-     */
-    @Bean
-    fun metaKafkaRebalanceListener(): KafkaBindingRebalanceListener =
-        object : KafkaBindingRebalanceListener {
-
-            /**
-             * Фиксирует первоначальные границы партиций и подтверждённые offsets.
-             * Инициирует проверку завершения первоначальной загрузки.
-             */
-            override fun onPartitionsAssigned(
-                bindingName: String,
-                consumer: org.apache.kafka.clients.consumer.Consumer<*, *>,
-                partitions: Collection<TopicPartition>,
-                initial: Boolean
-            ) {
-                if (bindingName !in MetaPartitionProgress.BINDINGS) return
-
-                if (partitions.isEmpty()) {
-                    progress.reportInitialLoad(consumer)
-                    return
-                }
-
-                val consumerName = consumer.groupMetadata().groupId()
-                val beginningOffsets = consumer.beginningOffsets(partitions)
-                val endOffsets = consumer.endOffsets(partitions)
-                val committedOffsets = consumer.committed(partitions.toSet())
-
-                partitions.forEach { partition ->
-                    metaIntegrationStorageService.initializePartition(
-                        consumerName = consumerName,
-                        topic = partition.topic(),
-                        partition = partition.partition(),
-                        initialStartOffset = beginningOffsets.getValue(partition),
-                        initialEndOffset = endOffsets.getValue(partition),
-                        committedOffset = committedOffsets[partition]?.offset()
-                    )
-                }
-
-                progress.reportInitialLoad(consumer)
-            }
-        }
-
-    /**
-     * Останавливает Kafka-контейнер при непредвиденной ошибке,
-     * не обработанной процессором сообщений.
-     */
-    @Bean
-    fun metaKafkaUnexpectedErrorHandler(): CommonErrorHandler =
-        CommonContainerStoppingErrorHandler()
-}
-
-package ru.sber.prm.sdex.controller.meta
-
-import io.swagger.v3.oas.annotations.tags.Tag
-import org.springframework.beans.factory.annotation.Autowired
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
-import org.springframework.web.bind.annotation.GetMapping
-import org.springframework.web.bind.annotation.RequestMapping
-import org.springframework.web.bind.annotation.RestController
-import ru.sber.prm.auth.aspect.IntrospectApiKey
-import ru.sber.prm.sdex.kafka.meta.MetaPartitionProgress
-
-/**
- * Внутренний REST-контроллер получения информации
- * о состоянии первоначальной загрузки данных META.
- */
-@RestController
-@RequestMapping("/internal/v1/meta")
-@Tag(description = "Запросы к META", name = "Requests to META")
-@ConditionalOnProperty(
-    prefix = "prm-auth",
-    name = ["introspect-integration-enabled"],
-    havingValue = "true"
-)
-open class InternalMetaInitialLoadController @Autowired constructor(
-    private val metaPartitionProgress: MetaPartitionProgress
-) {
-
-    /**
-     * Возвращает признак завершения первоначальной загрузки
-     * данных META по всем партициям топиков AI, ЕДАС и НСИ.
+     * Сведения об окончательной ошибке обработки Kafka-сообщения.
      *
-     * @return true, если первоначальная загрузка завершена
+     * @property code технический код ошибки
+     * @property description диагностическое описание
+     * @property attempts количество выполненных попыток
+     * @property payload очищенное содержимое сообщения
      */
-    @GetMapping("/initial-load/completed")
-    @PlatformAudit(
-        dataType = META,
-        actionType = GET_META_INITIAL_LOAD_STATUS,
-        value = "Получение статуса первоначальной загрузки данных META",
-        unauthorized = true
+    private data class Failure(
+        val code: String,
+        val description: String,
+        val attempts: Int = 1,
+        val payload: ByteArray? = null
     )
-    @IntrospectApiKey
-    open fun isInitialLoadComplete(): Boolean {
-        return metaPartitionProgress.isInitialLoadComplete()
-    }
-}
-
-1.5. application.yml
-Дополнить существующие настройки каждого консьюмера параметром idle-event-interval. Остальные параметры сохранить.
-spring:
-  cloud:
-    stream:
-      kafka:
-        bindings:
-          edasControlObjectConsumer-in-0:
-            consumer:
-              ack-mode: MANUAL_IMMEDIATE
-              idle-event-interval: 30000
-
-          metaNsiItemConsumer-in-0:
-            consumer:
-              ack-mode: MANUAL_IMMEDIATE
-              idle-event-interval: 30000
-
-          metaAiAgentConsumer-in-0:
-            consumer:
-              ack-mode: MANUAL_IMMEDIATE
-              idle-event-interval: 30000
-
-Добавить при отсутствии.
-prm-auth:
-  introspect-integration-enabled: true
-
-1.6. Оставить без изменений
-- MetaIntegrationStorageService
-- MetaKafkaMessageProcessor
-- MetaIntegrationPartitionStateEntity
-- MetaIntegrationPartitionStateRepository
-- MetaIntegrationPartitionStateId
-- PrmAiBackendFeignClientConfiguration
-- MetaIntegrationErrorRepository
-- MetaIntegrationErrorEntity
-- Liquibase.
-Часть 2. prm-ai-backend
-Класс	Действие
-InternalMetaInitialLoadFeignClient	Создать
-MetaLocalSyncStatusResolver	Создать
-InitiativeMetaAiObjectRepository	Дополнить
-MetaInitialLoadCompletionService	Создать
-InternalMetaIntegrationController	Заменить
-CiSolutionsUpdater	Заменить
-MetaAiObjectRelationService	Заменить
-application.yml	Дополнить
-2.1. InternalMetaInitialLoadFeignClient.kt
-Создать новый класс. Импорт AiFeignConfig использовать тот же, что в существующем InternalJiraFeignClient.
-package ru.sber.prm.client.meta
-
-import org.springframework.cloud.openfeign.FeignClient
-import org.springframework.web.bind.annotation.GetMapping
-import ru.sber.prm.config.AiFeignConfig
-
-/**
- * Клиент взаимодействия с prm-integr для получения
- * состояния первоначальной загрузки данных META.
- */
-@FeignClient(
-    name = "internal-meta-initial-load",
-    url = "\${rest.integr.base-url}",
-    configuration = [AiFeignConfig::class]
-)
-interface InternalMetaInitialLoadFeignClient {
 
     /**
-     * Получает признак завершения первоначальной загрузки
-     * по всем партициям трёх топиков META.
-     *
-     * @return true, если первоначальная загрузка завершена
+     * Временная ошибка, допускающая повторную обработку сообщения.
      */
-    @GetMapping("/internal/v1/meta/initial-load/completed")
-    fun isInitialLoadComplete(): Boolean
-}
+    private class TemporaryFailure(
+        val failure: Failure
+    ) : RuntimeException(failure.code)
 
-2.2. MetaLocalSyncStatusResolver.kt
-Создать новый класс.
-package ru.sber.prm.service.meta
+    private companion object {
 
-import org.slf4j.LoggerFactory
-import org.springframework.stereotype.Service
-import ru.sber.prm.client.meta.InternalMetaInitialLoadFeignClient
-import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSyncStatus
-
-/**
- * Определяет статус синхронизации локальных AI-объектов
- * в зависимости от завершения первоначальной загрузки META.
- *
- * Сохраняет подтверждённое завершение загрузки в памяти
- * текущего экземпляра приложения.
- */
-@Service
-class MetaLocalSyncStatusResolver(
-    private val integr: InternalMetaInitialLoadFeignClient
-) {
-
-    private val log = LoggerFactory.getLogger(javaClass)
-
-    @Volatile
-    private var completed = false
-
-    /**
-     * Фиксирует подтверждённое завершение первоначальной загрузки META.
-     */
-    fun confirmCompletion() {
-        completed = true
-    }
-
-    /**
-     * Определяет статус локальной записи без привязанного агента META.
-     *
-     * До завершения первоначальной загрузки устанавливает PENDING_SYNC.
-     * После подтверждения завершения устанавливает NOT_FOUND_IN_META.
-     *
-     * При недоступности prm-integr и отсутствии ранее полученного
-     * подтверждения сохраняет статус ожидания синхронизации.
-     *
-     * @return актуальный статус синхронизации локальной записи
-     */
-    fun resolve(): InitiativeMetaAiObjectSyncStatus {
-        if (!completed) {
-            try {
-                if (integr.isInitialLoadComplete()) {
-                    confirmCompletion()
-                }
-            } catch (ex: RuntimeException) {
-                log.warn(
-                    "META initial load status unknown, keeping pending. type={}",
-                    ex.javaClass.simpleName
-                )
-            }
-        }
-
-        return if (completed) {
-            InitiativeMetaAiObjectSyncStatus.NOT_FOUND_IN_META
-        } else {
-            InitiativeMetaAiObjectSyncStatus.PENDING_SYNC
-        }
-    }
-}
-
-2.3. InitiativeMetaAiObjectRepository.kt
-Дополнить существующий репозиторий. Остальные методы сохранить.
-
-Добавить импорты при отсутствии.
-import org.springframework.data.jpa.repository.Query
-import org.springframework.data.repository.query.Param
-import java.time.LocalDateTime
-
-Внутрь интерфейса InitiativeMetaAiObjectRepository добавить следующий код.
-/**
- * Результат обновления статусов локальных AI-объектов инициативы
- * после завершения первоначальной загрузки META.
- */
-interface InitialLoadChange {
-
-    /** Идентификатор инициативы. */
-    val initiativeId: Long
-
-    /** Количество фактически изменённых записей. */
-    val changedCount: Int
-}
-
-/**
- * Переводит активные локальные записи без привязанного агента META
- * из статуса PENDING_SYNC в NOT_FOUND_IN_META.
- *
- * Обрабатывает записи, созданные вручную или посредством файлового импорта.
- * Возвращает количество фактически изменённых записей по каждой инициативе
- * для формирования истории синхронизации.
- *
- * @param updatedAt время изменения записей
- * @return количество изменённых записей в разрезе инициатив
- */
-@Query(
-    value = """
-        WITH changed AS (
-            UPDATE initiative_meta_ai_object
-            SET sync_status = 'NOT_FOUND_IN_META',
-                updated_at = :updatedAt,
-                updated_by = NULL
-            WHERE is_active = TRUE
-              AND source IN ('MANUAL', 'FILE_IMPORT')
-              AND meta_agent_guid IS NULL
-              AND sync_status = 'PENDING_SYNC'
-            RETURNING initiative_id
+        /** Справочники НСИ, используемые при формировании карточек AI-объектов. */
+        val NSI_DIRECTORIES = setOf(
+            "ai_agent_status",
+            "as_criticality_type",
+            "as_status_type"
         )
-        SELECT initiative_id AS "initiativeId",
-               CAST(COUNT(*) AS integer) AS "changedCount"
-        FROM changed
-        GROUP BY initiative_id
-        ORDER BY initiative_id
-    """,
-    nativeQuery = true
-)
-fun completePendingSync(
-    @Param("updatedAt") updatedAt: LocalDateTime
-): List<InitialLoadChange>
 
-2.4. MetaInitialLoadCompletionService.kt
-Создать новый класс.
+        /** Допустимый формат технического кода ошибки. */
+        val ERROR_CODE = Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+        /** Наименования полей, разрешённые для диагностических сообщений. */
+        val VALIDATION_FIELDS = setOf(
+            "id",
+            "guid",
+            "date_last_change",
+            "module_control_object_id",
+            "directory",
+            "ck_id",
+            "ct_modify",
+            "cl_active",
+            "cl_deleted"
+        )
+
+        /** HTTP-статусы, допускающие повторную обработку. */
+        val TEMPORARY_STATUSES = setOf(408, 429, 500, 502, 503, 504)
+
+        /** Формат допустимого ключа Kafka-сообщения. */
+        val UUID_KEY = Regex("(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+    }
+}
+
+Часть 2. prm-ai-backend
+2.1. MetaPayloadMapper.kt
+Добавить импорт:
+import ru.sber.prm.exception.FieldError
+
+Заменить метод toNsiValue()
+/**
+ * Формирует актуальное значение справочника META НСИ.
+ *
+ * Удалённый элемент всегда сохраняется как неактивный.
+ * При отсутствии признака активности неудалённый элемент
+ * считается активным.
+ *
+ * @param dto входящие данные элемента НСИ
+ * @param id составной идентификатор элемента справочника
+ * @param sourceChangedAt версия записи в источнике
+ * @param updatedAt время обработки сообщения
+ * @return актуальное состояние элемента справочника
+ */
+fun toNsiValue(
+    dto: MetaNsiItemDto,
+    id: MetaNsiValueId,
+    sourceChangedAt: OffsetDateTime?,
+    updatedAt: OffsetDateTime
+): MetaNsiValueEntity =
+    MetaNsiValueEntity(
+        id = id,
+        name = dto.cvName,
+        sourceChangedAt = sourceChangedAt,
+        isActive = dto.clDeleted != true && dto.clActive != false,
+        updatedAt = updatedAt
+    )
+
+Заменить метод map()
+/**
+ * Преобразует исходное JSON-сообщение META в соответствующий DTO.
+ *
+ * При некорректном формате атрибута формирует контролируемую
+ * ошибку валидации с указанием наименования поля.
+ *
+ * @param payload исходное содержимое сообщения
+ * @param type класс целевого DTO
+ * @return десериализованное сообщение
+ * @throws AiBadRequestException при некорректном формате данных
+ */
+private fun <T> map(payload: ObjectNode, type: Class<T>): T {
+    return try {
+        objectMapper.treeToValue<T>(payload, type)
+    } catch (exception: JacksonException) {
+        val operationDetails = "Десериализация входящего сообщения META"
+
+        val errorMessage = MessageFormat.format(
+            messageProvider[META_INVALID_PAYLOAD],
+            type.simpleName
+        )
+
+        val fieldName = exception.path
+            .firstOrNull()
+            ?.propertyName
+            ?.takeIf { it in DIAGNOSTIC_FIELDS }
+
+        val fieldErrors = fieldName?.let {
+            listOf(
+                FieldError(
+                    key = it,
+                    messages = listOf(errorMessage)
+                )
+            )
+        }
+
+        log.logError(
+            operationDetails = operationDetails,
+            errorMessage = errorMessage
+        )
+
+        throw AiBadRequestException(
+            errorCode = META_INVALID_PAYLOAD,
+            message = errorMessage,
+            fieldErrors = fieldErrors,
+            operationDetails = operationDetails
+        )
+    }
+}
+
+Добавить в companion object
+private companion object {
+
+    /** Атрибуты META, разрешённые для диагностики ошибок десериализации. */
+    val DIAGNOSTIC_FIELDS = setOf(
+        "id",
+        "guid",
+        "date_last_change",
+        "module_control_object_id",
+        "directory",
+        "ck_id",
+        "ct_modify",
+        "cl_active",
+        "cl_deleted"
+    )
+}
+
+Если companion object уже существует, добавь в него только DIAGNOSTIC_FIELDS.
+2.2. MetaNsiService.kt
+Заменить целиком.
 package ru.sber.prm.service.meta
 
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
-import org.springframework.transaction.support.TransactionSynchronization
-import org.springframework.transaction.support.TransactionSynchronizationManager
-import ru.sber.prm.entity.InitiativeAiObjectHistoryEntity
-import ru.sber.prm.entity.enums.InitiativeAiObjectEventType
-import ru.sber.prm.repository.AIAgentRepository
-import ru.sber.prm.repository.InitiativeAiObjectHistoryRepository
-import ru.sber.prm.repository.InitiativeMetaAiObjectRepository
-import java.time.LocalDateTime
-
-/**
- * Обрабатывает завершение первоначальной загрузки данных META.
- *
- * Обновляет статусы оставшихся локальных записей без привязанного
- * AI-агента и формирует историю фактических изменений.
- */
-@Service
-class MetaInitialLoadCompletionService(
-    private val lockService: MetaSnapshotLockService,
-    private val localSyncStatusResolver: MetaLocalSyncStatusResolver,
-    private val initiativeMetaAiObjectRepository: InitiativeMetaAiObjectRepository,
-    private val aiAgentRepository: AIAgentRepository,
-    private val historyRepository: InitiativeAiObjectHistoryRepository
-) {
-
-    /**
-     * Переводит ожидающие локальные записи в статус NOT_FOUND_IN_META.
-     *
-     * Создаёт одно событие META_SYNC на каждую изменённую инициативу
-     * с указанием количества фактически изменённых записей.
-     *
-     * Подтверждает завершение первоначальной загрузки после успешного
-     * завершения транзакции.
-     *
-     * Повторный вызов при отсутствии ожидающих записей
-     * не создаёт дополнительных событий истории.
-     */
-    @Transactional(
-        isolation = Isolation.READ_COMMITTED,
-        rollbackFor = [Exception::class]
-    )
-    fun completeInitialLoad() {
-        lockService.lockSynchronization()
-
-        val now = LocalDateTime.now()
-
-        val changes = initiativeMetaAiObjectRepository.completePendingSync(now)
-
-        if (changes.isNotEmpty()) {
-            val events = changes.map { change ->
-                InitiativeAiObjectHistoryEntity(
-                    initiative = aiAgentRepository.getReferenceById(change.initiativeId),
-                    eventType = InitiativeAiObjectEventType.META_SYNC,
-                    changedObjectsCount = change.changedCount,
-                    createdAt = now
-                )
-            }
-
-            historyRepository.saveAll(events)
-        }
-
-        TransactionSynchronizationManager.registerSynchronization(
-            object : TransactionSynchronization {
-
-                /**
-                 * Подтверждает завершение загрузки после фиксации
-                 * изменений статусов и истории в БД.
-                 */
-                override fun afterCommit() {
-                    localSyncStatusResolver.confirmCompletion()
-                }
-            }
-        )
-    }
-}
-
-2.5. InternalMetaIntegrationController.kt
-Заменить существующий класс.
-package ru.sber.prm.controller.meta
-
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
-import org.springframework.web.bind.annotation.PostMapping
-import org.springframework.web.bind.annotation.RequestBody
-import org.springframework.web.bind.annotation.RequestMapping
-import org.springframework.web.bind.annotation.RestController
-import ru.sber.prm.auth.aspect.IntrospectApiKey
-import ru.sber.prm.service.meta.MetaAiAgentService
-import ru.sber.prm.service.meta.MetaControlObjectService
-import ru.sber.prm.service.meta.MetaInitialLoadCompletionService
-import ru.sber.prm.service.meta.MetaNsiService
-import tools.jackson.databind.node.ObjectNode
-
-/**
- * Внутренний REST-контроллер интеграции с META.
- *
- * Принимает сведения об объектах управления ЕДАС, элементах НСИ,
- * AI-агентах и завершении первоначальной загрузки данных.
- */
-@RestController
-@RequestMapping("/internal/v1/meta")
-@ConditionalOnProperty(
-    prefix = "prm-auth",
-    name = ["introspect-integration-enabled"],
-    havingValue = "true"
-)
-class InternalMetaIntegrationController(
-    private val metaControlObjectService: MetaControlObjectService,
-    private val metaNsiService: MetaNsiService,
-    private val metaAiAgentService: MetaAiAgentService,
-    private val initialLoadCompletionService: MetaInitialLoadCompletionService
-) {
-
-    /**
-     * Синхронизирует сведения об объекте управления ЕДАС.
-     *
-     * @param request содержимое сообщения Kafka
-     */
-    @IntrospectApiKey
-    @PostMapping("/edas/control-objects")
-    fun synchronizeControlObject(
-        @RequestBody request: ObjectNode
-    ) {
-        metaControlObjectService.synchronize(request)
-    }
-
-    /**
-     * Синхронизирует элемент нормативно-справочной информации META.
-     *
-     * @param request содержимое сообщения Kafka
-     */
-    @IntrospectApiKey
-    @PostMapping("/nsi/items")
-    fun synchronizeNsiItem(
-        @RequestBody request: ObjectNode
-    ) {
-        metaNsiService.synchronize(request)
-    }
-
-    /**
-     * Синхронизирует сведения об AI-агенте META
-     * и его связях с инициативами.
-     *
-     * @param request содержимое сообщения Kafka
-     */
-    @IntrospectApiKey
-    @PostMapping("/ai-agents")
-    fun synchronizeAiAgent(
-        @RequestBody request: ObjectNode
-    ) {
-        metaAiAgentService.synchronize(request)
-    }
-
-    /**
-     * Обрабатывает уведомление от prm-integr о завершении
-     * первоначальной загрузки данных META по всем трём топикам.
-     */
-    @IntrospectApiKey
-    @PostMapping("/initial-load/complete")
-    fun completeInitialLoad() {
-        initialLoadCompletionService.completeInitialLoad()
-    }
-}
-
-2.6. CiSolutionsUpdater.kt
-Заменить существующий класс.
-package ru.sber.prm.service.aiagent
-
-import org.springframework.stereotype.Service
-import org.springframework.transaction.annotation.Propagation
-import org.springframework.transaction.annotation.Transactional
-import ru.sber.prm.entity.AIAgentEntity
-import ru.sber.prm.entity.InitiativeMetaAiObjectEntity
-import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSource
+import ru.sber.prm.entity.meta.MetaNsiValueId
 import ru.sber.prm.exception.AiBadRequestException
+import ru.sber.prm.exception.FieldError
+import ru.sber.prm.logger.logError
+import ru.sber.prm.logger.logger
+import ru.sber.prm.mapper.meta.MetaPayloadMapper
 import ru.sber.prm.messageprovider.MessageProvider
-import ru.sber.prm.repository.InitiativeMetaAiObjectRepository
-import ru.sber.prm.service.meta.MetaAiObjectSynchronizationService
-import ru.sber.prm.service.meta.MetaLocalSyncStatusResolver
+import ru.sber.prm.repository.meta.MetaNsiValueRepository
 import ru.sber.prm.service.metaaiobjects.MetaAiObjectsHistoryService
-import ru.sber.prm.service.metaaiobjects.history.MetaAiObjectVisibleStateService
-import ru.sber.prm.utils.Metadata.ErrorMessages.IncorrectInputValue
-import java.time.LocalDateTime
-
-/**
- * Управляет редактируемым набором КЭ инициативы.
- *
- * Выполняет валидацию входных данных, создание, восстановление
- * и деактивацию локальных записей с сохранением защищённых КЭ,
- * полученных в результате синхронизации с META.
- */
-@Service
-class CiSolutionsUpdater(
-    private val initiativeMetaAiObjectRepository: InitiativeMetaAiObjectRepository,
-    private val metaAiObjectSynchronizationService: MetaAiObjectSynchronizationService,
-    private val metaAiObjectsHistoryService: MetaAiObjectsHistoryService,
-    private val visibleStateService: MetaAiObjectVisibleStateService,
-    private val messageProvider: MessageProvider,
-    private val localSyncStatusResolver: MetaLocalSyncStatusResolver
-) {
-
-    /**
-     * Заменяет редактируемый набор КЭ инициативы.
-     *
-     * Сравнивает значения без учёта порядка и повторов.
-     * Сохраняет КЭ, защищённые от удаления данными META.
-     *
-     * Вызывается после проверки прав пользователя, блокировки
-     * синхронизации META и строки инициативы.
-     *
-     * @param agent редактируемая инициатива
-     * @param rawValue значение поля ciSolutions из PATCH-запроса
-     * @param userId идентификатор пользователя
-     * @return true, если редактируемый набор КЭ изменился
-     * @throws AiBadRequestException при некорректном формате входных данных
-     */
-    @Transactional(propagation = Propagation.MANDATORY)
-    fun updateCiSolutions(agent: AIAgentEntity, rawValue: Any?, userId: Long): Boolean {
-        if (rawValue == null) return false
-
-        val requested = parseCiSolutions(rawValue)
-        val active = initiativeMetaAiObjectRepository.findActiveByInitiativeId(agent.id)
-
-        val linked = active.filter { it.metaAgentGuid != null }
-
-        val protectedCis = visibleStateService.resolveRelations(linked)
-            .mapNotNull { it.ci }
-            .toSet()
-
-        val editable = active.filter {
-            it.metaAgentGuid == null &&
-                    it.source != InitiativeMetaAiObjectSource.META_SYNC &&
-                    !it.ciSolution.isNullOrBlank() &&
-                    it.ciSolution !in protectedCis
-        }
-
-        val current = editable.mapNotNull { it.ciSolution }.toSet()
-        val desired = requested - protectedCis
-
-        if (current == desired) return false
-
-        val added = desired - current
-        val removed = editable.filter { it.ciSolution !in desired }
-        val editor = userId.toString()
-
-        if (added.isNotEmpty()) {
-            val rows = initiativeMetaAiObjectRepository.findAllWithCiSolutionByInitiativeId(agent.id)
-
-            restoreOrCreate(agent, rows, added, editor)
-        }
-
-        removed.forEach {
-            it.isActive = false
-            it.updatedBy = editor
-            it.updatedAt = LocalDateTime.now()
-        }
-
-        initiativeMetaAiObjectRepository.flush()
-
-        synchronizeAfterPatch(agent.id)
-
-        return true
-    }
-
-    /**
-     * Валидирует и нормализует переданный набор КЭ.
-     *
-     * Удаляет пробелы по краям строк и исключает повторяющиеся значения.
-     * Допускает пустой массив для очистки редактируемого набора.
-     *
-     * @param rawValue входное значение поля ciSolutions
-     * @return уникальный набор непустых строк
-     * @throws AiBadRequestException при некорректном типе или пустом значении
-     */
-    private fun parseCiSolutions(rawValue: Any): Set<String> {
-        val values = rawValue as? List<*> ?: invalidValue()
-
-        return values.mapTo(linkedSetOf()) { value ->
-            (value as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: invalidValue()
-        }
-    }
-
-    /**
-     * Восстанавливает ранее деактивированные локальные записи
-     * или создаёт новые для добавленных КЭ.
-     *
-     * Определяет первоначальный статус записей с учётом завершения
-     * первоначальной загрузки данных META.
-     *
-     * @param agent редактируемая инициатива
-     * @param rows существующие записи инициативы, включая неактивные
-     * @param added добавляемые КЭ
-     * @param userId идентификатор пользователя
-     */
-    private fun restoreOrCreate(
-        agent: AIAgentEntity,
-        rows: List<InitiativeMetaAiObjectEntity>,
-        added: Set<String>,
-        userId: String
-    ) {
-        val localStatus = localSyncStatusResolver.resolve()
-
-        val inactiveByCi = rows.asSequence()
-            .filter {
-                !it.isActive &&
-                        it.metaAgentGuid == null &&
-                        it.source != InitiativeMetaAiObjectSource.META_SYNC
-            }
-            .filter { it.ciSolution in added }
-            .groupBy { it.ciSolution }
-
-        for (ci in added) {
-            val inactive = inactiveByCi[ci]?.minByOrNull { it.id }
-
-            if (inactive != null) {
-                inactive.isActive = true
-                inactive.manualCiSolution = ci
-                inactive.crossgoal = null
-                inactive.syncStatus = localStatus
-                inactive.updatedBy = userId
-                inactive.updatedAt = LocalDateTime.now()
-            } else {
-                initiativeMetaAiObjectRepository.save(
-                    InitiativeMetaAiObjectEntity(
-                        initiative = agent,
-                        crossgoal = null,
-                        ciSolution = ci,
-                        manualCiSolution = ci,
-                        source = InitiativeMetaAiObjectSource.MANUAL,
-                        isActive = true,
-                        syncStatus = localStatus,
-                        createdBy = userId,
-                        updatedBy = userId,
-                        updatedAt = LocalDateTime.now()
-                    )
-                )
-            }
-        }
-    }
-
-    /**
-     * Выполняет повторное сопоставление AI-объектов инициативы
-     * с актуальными данными META после изменения набора КЭ.
-     *
-     * Формирует историю фактических автоматических изменений,
-     * произошедших после применения ручного набора.
-     *
-     * @param initiativeId идентификатор инициативы
-     */
-    private fun synchronizeAfterPatch(initiativeId: Long) {
-        val keys = setOfNotNull(metaAiObjectSynchronizationService.resolveEffectiveCrossgoal(initiativeId))
-
-        val scope = metaAiObjectSynchronizationService.affectedByInitiative(initiativeId, keys)
-
-        val before = metaAiObjectsHistoryService.captureVisibleState(scope)
-
-        metaAiObjectSynchronizationService.synchronizeByInitiative(initiativeId, keys)
-
-        metaAiObjectsHistoryService.writeMetaSyncEvents(before, scope)
-    }
-
-    /**
-     * Формирует исключение при некорректном значении поля ciSolutions.
-     *
-     * @throws AiBadRequestException ошибка валидации входных данных
-     */
-    private fun invalidValue(): Nothing = throw AiBadRequestException(
-        errorCode = IncorrectInputValue,
-        message = messageProvider[IncorrectInputValue]
-    )
-}
-
-2.7. MetaAiObjectRelationService.kt
-Заменить существующий класс.
-package ru.sber.prm.service.meta.synchronization
-
-import org.springframework.stereotype.Service
-import org.springframework.transaction.annotation.Propagation
-import org.springframework.transaction.annotation.Transactional
-import ru.sber.prm.entity.AIAgentEntity
-import ru.sber.prm.entity.InitiativeMetaAiObjectEntity
-import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSource
-import ru.sber.prm.entity.enums.InitiativeMetaAiObjectSyncStatus
-import ru.sber.prm.entity.meta.MetaAiAgentStateEntity
-import ru.sber.prm.repository.InitiativeMetaAiObjectRepository
-import ru.sber.prm.repository.meta.MetaControlObjectStateRepository
-import ru.sber.prm.service.meta.MetaLocalSyncStatusResolver
-import java.time.LocalDateTime
+import ru.sber.prm.utils.Metadata.ErrorMessages.META_REQUIRED_FIELD
+import tools.jackson.databind.node.ObjectNode
+import java.text.MessageFormat
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 
 /**
- * Управляет связями инициатив с AI-агентами META.
+ * Обрабатывает сообщения нормативно-справочной информации META.
  *
- * Создаёт, восстанавливает, обновляет и деактивирует связи
- * на основании актуальных данных AI-агентов и объектов управления ЕДАС.
+ * Сохраняет актуальные значения используемых справочников,
+ * контролирует версии входящих сообщений и формирует историю
+ * фактических изменений отображаемых данных AI-объектов.
  */
 @Service
-@Transactional(propagation = Propagation.MANDATORY)
-class MetaAiObjectRelationService(
-    private val initiativeMetaAiObjectRepository: InitiativeMetaAiObjectRepository,
-    private val metaControlObjectStateRepository: MetaControlObjectStateRepository,
-    private val localSyncStatusResolver: MetaLocalSyncStatusResolver
+class MetaNsiService(
+    private val metaPayloadMapper: MetaPayloadMapper,
+    private val metaNsiValueRepository: MetaNsiValueRepository,
+    private val metaSnapshotLockService: MetaSnapshotLockService,
+    private val metaAiObjectsHistoryService: MetaAiObjectsHistoryService,
+    private val messageProvider: MessageProvider
 ) {
 
-    /**
-     * Освобождает связь инициативы с AI-агентом META.
-     *
-     * Для локальной записи восстанавливает исходное значение КЭ
-     * и определяет статус с учётом завершения первоначальной загрузки.
-     *
-     * Автоматически созданную запись переводит в неактивное состояние.
-     *
-     * @param relation освобождаемая связь инициативы с AI-агентом
-     */
-    fun releaseRelation(relation: InitiativeMetaAiObjectEntity) {
-        if (relation.source == InitiativeMetaAiObjectSource.META_SYNC) {
-            relation.isActive = false
-            relation.syncStatus = InitiativeMetaAiObjectSyncStatus.NOT_FOUND_IN_META
-        } else {
-            relation.ciSolution = requireNotNull(relation.manualCiSolution) {
-                "Не указан исходный КЭ локального объекта ${relation.id}"
-            }
+    private val log by logger()
 
-            relation.metaAgentGuid = null
-            relation.crossgoal = null
-            relation.name = null
-            relation.isAgent = null
-            relation.gigausage = null
-            relation.metaLink = null
-            relation.syncStatus = localSyncStatusResolver.resolve()
+    /**
+     * Синхронизирует элемент справочника META НСИ.
+     *
+     * Обрабатывает только поддерживаемые справочники.
+     * Принимает новую запись или более позднюю версию существующей записи.
+     * Повторные и устаревшие сообщения пропускает без изменения данных.
+     *
+     * @param payload входящее сообщение META НСИ
+     * @throws AiBadRequestException при отсутствии обязательных атрибутов
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    fun synchronize(payload: ObjectNode) {
+        val directory = getDirectory(payload)
+
+        if (directory !in MetaNsiLookupService.SUPPORTED_DIRECTORIES) {
+            log.debug("Unsupported META NSI directory ignored")
+
+            return
         }
 
-        relation.lastSyncAt = null
-        relation.updatedBy = null
-        relation.updatedAt = LocalDateTime.now()
-    }
+        val item = metaPayloadMapper.mapNsiItem(payload)
 
-    /**
-     * Создаёт автоматическую связь инициативы с AI-агентом META
-     * или восстанавливает ранее деактивированную автоматическую запись.
-     *
-     * @param initiative инициатива для привязки AI-агента
-     * @param agent актуальное состояние AI-агента META
-     * @param key ключ CROSSGOAL инициативы
-     */
-    fun createAutomaticRelation(
-        initiative: AIAgentEntity,
-        agent: MetaAiAgentStateEntity,
-        key: String
-    ) {
-        val existing = initiativeMetaAiObjectRepository.findAllByMetaAgentGuid(agent.metaAgentGuid)
-            .firstOrNull {
-                !it.isActive &&
-                        it.initiative?.id == initiative.id &&
-                        it.source == InitiativeMetaAiObjectSource.META_SYNC
-            }
+        val ckId = item.ckId ?: missingField("ck_id")
 
-        val relation = existing ?: InitiativeMetaAiObjectEntity(
-            initiative = initiative,
-            crossgoal = key,
-            ciSolution = null,
-            source = InitiativeMetaAiObjectSource.META_SYNC,
-            isActive = true,
-            metaAgentGuid = agent.metaAgentGuid,
-            syncStatus = InitiativeMetaAiObjectSyncStatus.PARTIAL,
-            updatedAt = LocalDateTime.now()
+        val id = MetaNsiValueId(
+            directory = directory,
+            value = ckId.toString()
         )
 
-        updateRelation(relation, initiative, agent, key)
-
-        if (existing == null) {
-            relation.lastSyncAt = OffsetDateTime.now(ZoneOffset.UTC)
-
-            initiativeMetaAiObjectRepository.save(relation)
-        }
-    }
-
-    /**
-     * Деактивирует автоматическую запись перед объединением
-     * с существующей локальной записью инициативы.
-     *
-     * Освобождает идентификатор AI-агента и значение КЭ.
-     *
-     * @param automatic автоматически созданная связь
-     */
-    fun deactivateMergedRelation(automatic: InitiativeMetaAiObjectEntity) {
-        automatic.isActive = false
-        automatic.metaAgentGuid = null
-        automatic.ciSolution = null
-        automatic.lastSyncAt = null
-        automatic.syncStatus = InitiativeMetaAiObjectSyncStatus.NOT_FOUND_IN_META
-        automatic.updatedAt = LocalDateTime.now()
-    }
-
-    /**
-     * Обновляет связь инициативы на основании актуального состояния
-     * AI-агента META и связанного объекта управления ЕДАС.
-     *
-     * При отсутствии фактических изменений сохраняет предыдущие
-     * значения времени обновления и синхронизации.
-     *
-     * @param relation обновляемая связь
-     * @param initiative связанная инициатива
-     * @param agent актуальное состояние AI-агента META
-     * @param key ключ CROSSGOAL инициативы
-     */
-    fun updateRelation(
-        relation: InitiativeMetaAiObjectEntity,
-        initiative: AIAgentEntity,
-        agent: MetaAiAgentStateEntity,
-        key: String
-    ) {
-        val ci = resolveCiSolution(agent)
-
-        val status = if (ci == null) {
-            InitiativeMetaAiObjectSyncStatus.PARTIAL
-        } else {
-            InitiativeMetaAiObjectSyncStatus.SYNCED
+        val incomingVersion = item.ctModify?.let {
+            MetaSnapshotVersionPolicy.normalize(it)
         }
 
-        if (matchesProjection(relation, initiative, agent, key, ci, status)) return
+        metaSnapshotLockService.lockSynchronization()
 
-        relation.initiative = initiative
-        relation.crossgoal = key
-        relation.metaAgentGuid = agent.metaAgentGuid
-        relation.ciSolution = ci
-        relation.name = agent.name
-        relation.isAgent = agent.isAgent
-        relation.gigausage = agent.gigausage
-        relation.metaLink = null
-        relation.syncStatus = status
-        relation.isActive = true
-        relation.updatedBy = null
-        relation.updatedAt = LocalDateTime.now()
-        relation.lastSyncAt = OffsetDateTime.now(ZoneOffset.UTC)
+        metaSnapshotLockService.lock(
+            namespace = "meta_nsi_value",
+            objectKey = "$directory:$ckId"
+        )
+
+        val stored = metaNsiValueRepository.findById(id).orElse(null)
+
+        val state = metaPayloadMapper.toNsiValue(
+            dto = item,
+            id = id,
+            sourceChangedAt = incomingVersion,
+            updatedAt = OffsetDateTime.now(ZoneOffset.UTC)
+        )
+
+        if (stored != null) {
+            val storedVersion = stored.sourceChangedAt
+
+            if (incomingVersion == null || (storedVersion != null && !incomingVersion.isAfter(storedVersion))) {
+                val sameVersion = incomingVersion == null && storedVersion == null ||
+                        incomingVersion != null &&
+                        storedVersion != null &&
+                        incomingVersion.isEqual(storedVersion)
+
+                if (sameVersion && (stored.name != state.name || stored.isActive != state.isActive)) {
+                    log.warn(
+                        "Conflicting NSI version: directory={}, ckId={}",
+                        directory,
+                        ckId
+                    )
+                }
+
+                return
+            }
+        }
+
+        val affectedInitiativeIds = metaAiObjectsHistoryService.affectedByNsi(
+            directory,
+            id.value
+        )
+
+        val before = metaAiObjectsHistoryService.captureVisibleState(affectedInitiativeIds)
+
+        metaNsiValueRepository.saveAndFlush(state)
+
+        metaAiObjectsHistoryService.writeMetaSyncEvents(before, affectedInitiativeIds)
     }
 
     /**
-     * Получает актуальное значение КЭ из объекта управления ЕДАС,
-     * связанного с модулем AI-агента META.
+     * Получает техническое наименование справочника из входящего сообщения.
      *
-     * @param agent актуальное состояние AI-агента META
-     * @return значение serviceDeskId или null при отсутствии данных
+     * @param payload входящее сообщение META НСИ
+     * @return техническое наименование справочника
+     * @throws AiBadRequestException при отсутствии обязательного поля directory
      */
-    private fun resolveCiSolution(agent: MetaAiAgentStateEntity): String? {
-        val guid = agent.moduleControlObjectId ?: return null
-
-        return metaControlObjectStateRepository.findById(guid)
-            .orElse(null)
-            ?.serviceDeskId
+    private fun getDirectory(payload: ObjectNode): String {
+        return payload.path("directory")
+            .takeIf { it.isTextual }
+            ?.asText()
             ?.takeIf { it.isNotBlank() }
+            ?: missingField("directory")
     }
 
     /**
-     * Проверяет соответствие текущей связи актуальным данным META.
+     * Формирует ошибку валидации обязательного атрибута НСИ.
      *
-     * @param relation проверяемая связь
-     * @param initiative связанная инициатива
-     * @param agent актуальное состояние AI-агента META
-     * @param key ключ CROSSGOAL инициативы
-     * @param ci актуальное значение КЭ
-     * @param status актуальный статус синхронизации
-     * @return true, если обновление связи не требуется
+     * @param field наименование отсутствующего атрибута
+     * @throws AiBadRequestException ошибка валидации входящего сообщения
      */
-    private fun matchesProjection(
-        relation: InitiativeMetaAiObjectEntity,
-        initiative: AIAgentEntity,
-        agent: MetaAiAgentStateEntity,
-        key: String,
-        ci: String?,
-        status: InitiativeMetaAiObjectSyncStatus
-    ): Boolean {
-        return relation.initiative?.id == initiative.id &&
-                relation.crossgoal == key &&
-                relation.metaAgentGuid == agent.metaAgentGuid &&
-                relation.ciSolution == ci &&
-                relation.name == agent.name &&
-                relation.isAgent == agent.isAgent &&
-                relation.gigausage == agent.gigausage &&
-                relation.metaLink == null &&
-                relation.syncStatus == status &&
-                relation.isActive
+    private fun missingField(field: String): Nothing {
+        val operationDetails = "Валидация сообщения справочника META НСИ"
+
+        val errorMessage = MessageFormat.format(
+            messageProvider[META_REQUIRED_FIELD],
+            "META NSI",
+            field
+        )
+
+        log.logError(
+            operationDetails = operationDetails,
+            errorMessage = errorMessage
+        )
+
+        throw AiBadRequestException(
+            errorCode = META_REQUIRED_FIELD,
+            message = errorMessage,
+            operationDetails = operationDetails,
+            fieldErrors = listOf(
+                FieldError(
+                    key = field,
+                    messages = listOf(errorMessage)
+                )
+            )
+        )
     }
 }
 
-2.8. application.yml
-Дополнить существующие настройки Feign-клиентов.
-spring:
-  cloud:
-    openfeign:
-      client:
-        config:
-          internal-meta-initial-load:
-            connectTimeout: 1000
-            readTimeout: 2000
+2.3. MetaAiAgentService.kt
+Добавить импорт:
+import ru.sber.prm.exception.FieldError
 
-Проверить наличие существующих настроек.
-rest:
-  integr:
-    base-url: ${INTEGR_URL}
+Заменить метод validate().
+/**
+ * Проверяет обязательные технические атрибуты сообщения AI-агента META.
+ *
+ * @param aiAgent входящие данные AI-агента
+ * @throws AiBadRequestException при отсутствии идентификатора
+ * или даты изменения записи в источнике
+ */
+private fun validate(aiAgent: MetaAiAgentDto) {
+    val missingFields = buildList {
+        if (aiAgent.id == null) add("id")
+        if (aiAgent.dateLastChange == null) add("date_last_change")
+    }
 
-prm-auth:
-  introspect-integration-enabled: true
+    if (missingFields.isEmpty()) return
+
+    val operationDetails = "Валидация сообщения ИИ-агента META"
+
+    val fieldErrors = missingFields.map { field ->
+        FieldError(
+            key = field,
+            messages = listOf(
+                MessageFormat.format(
+                    messageProvider[META_REQUIRED_FIELD],
+                    "META AI Agent",
+                    field
+                )
+            )
+        )
+    }
+
+    val errorMessage = fieldErrors
+        .flatMap { it.messages }
+        .joinToString(", ")
+
+    log.logError(
+        operationDetails = operationDetails,
+        errorMessage = errorMessage
+    )
+
+    throw AiBadRequestException(
+        errorCode = META_REQUIRED_FIELD,
+        message = errorMessage,
+        operationDetails = operationDetails,
+        fieldErrors = fieldErrors
+    )
+}
+
+2.4. MetaControlObjectService.kt
+Добавить импорт:
+import ru.sber.prm.exception.FieldError
+
+Заменить метод validate().
+/**
+ * Проверяет обязательные технические атрибуты
+ * входящего сообщения объекта управления ЕДАС.
+ *
+ * @param controlObject входящие данные объекта управления
+ * @throws AiBadRequestException при отсутствии идентификатора
+ * или даты изменения записи в источнике
+ */
+private fun validate(controlObject: EdasControlObjectDto) {
+    val missingFields = buildList {
+        if (controlObject.guid == null) add("guid")
+        if (controlObject.dateLastChange == null) add("date_last_change")
+    }
+
+    if (missingFields.isEmpty()) return
+
+    val operationDetails = "Валидация сообщения объекта управления EDAS"
+
+    val fieldErrors = missingFields.map { field ->
+        FieldError(
+            key = field,
+            messages = listOf(
+                MessageFormat.format(
+                    messageProvider[META_REQUIRED_FIELD],
+                    "EDAS",
+                    field
+                )
+            )
+        )
+    }
+
+    val errorMessage = fieldErrors
+        .flatMap { it.messages }
+        .joinToString(", ")
+
+    log.logError(
+        operationDetails = operationDetails,
+        errorMessage = errorMessage
+    )
+
+    throw AiBadRequestException(
+        errorCode = META_REQUIRED_FIELD,
+        message = errorMessage,
+        operationDetails = operationDetails,
+        fieldErrors = fieldErrors
+    )
+}
 
 
 
