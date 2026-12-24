@@ -1,6 +1,4 @@
 ```java
-
-```
 package ru.sber.prm.sdex.integration.meta
 
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -870,7 +868,6 @@ class MetaIntegrationStorageIntegrationTest {
         entityManager.clear()
     }
 }
-```
 
 <zonky-embedded-database-spring.version>2.8.0</zonky-embedded-database-spring.version>
 <zonky.embedded-postgres.version>2.1.0</zonky.embedded-postgres.version>
