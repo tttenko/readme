@@ -1,4 +1,3 @@
 ```java
-Test-Path "C:\Program Files\Git\cmd\git.exe"
-
+--add-opens=java.base/java.util=ALL-UNNAMED
 ```
